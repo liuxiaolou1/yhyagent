@@ -6,7 +6,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -17,6 +17,22 @@ class Role(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
     TOOL = "tool"
+
+
+class FileAttachment(BaseModel):
+    """消息关联的文件附件安全元数据（不包含宿主机磁盘路径，兼容单人/多用户隔离）。"""
+
+    id: str = Field(default_factory=lambda: f"file_{uuid4().hex[:12]}")
+    user_id: str = "default"
+    filename: str
+    mime_type: str = "application/octet-stream"
+    size: int = 0
+    kind: Literal["image", "table", "document", "code", "generated"] = "document"
+    char_count: int = 0
+    row_count: int = 0
+    col_count: int = 0
+    version: int = 1
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class ToolCall(BaseModel):
@@ -60,6 +76,8 @@ class Message(BaseModel):
     id: str = Field(default_factory=lambda: f"msg_{uuid4().hex[:12]}")
     role: Role
     content: str = ""
+    reasoning: str = ""
+    attachments: list[FileAttachment] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
     tool_name: str | None = None
@@ -71,8 +89,8 @@ class Message(BaseModel):
         return cls(role=Role.SYSTEM, content=content)
 
     @classmethod
-    def user(cls, content: str) -> Message:
-        return cls(role=Role.USER, content=content)
+    def user(cls, content: str, *, attachments: list[FileAttachment] | None = None) -> Message:
+        return cls(role=Role.USER, content=content, attachments=list(attachments or []))
 
     @classmethod
     def assistant(
@@ -81,10 +99,14 @@ class Message(BaseModel):
         tool_calls: list[ToolCall] | None = None,
         *,
         model_name: str | None = None,
+        attachments: list[FileAttachment] | None = None,
+        reasoning: str = "",
     ) -> Message:
         return cls(
             role=Role.ASSISTANT,
             content=content,
+            reasoning=reasoning or "",
+            attachments=list(attachments or []),
             tool_calls=tool_calls or [],
             model_name=model_name,
         )
@@ -103,6 +125,7 @@ class ModelResponse(BaseModel):
     """ModelClient 返回给应用层的标准响应。"""
 
     content: str = ""
+    reasoning: str = ""
     tool_calls: list[ToolCall] = Field(default_factory=list)
     model_name: str = ""
     usage: dict[str, int] = Field(default_factory=dict)

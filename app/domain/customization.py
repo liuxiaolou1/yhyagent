@@ -25,6 +25,7 @@ class CustomizationCategory(StrEnum):
 
 class CustomizationStatus(StrEnum):
     INCLUDED = "included"
+    LAZY = "lazy"
     DEMOTED_TO_POINTER = "demoted_to_pointer"
     EXCLUDED = "excluded"
 
@@ -107,6 +108,7 @@ class CustomizationCategorySummary(BaseModel):
     ratio: float = 0.0
     count: int = 0
     included_count: int = 0
+    lazy_count: int = 0
     demoted_count: int = 0
     excluded_count: int = 0
     items: list[CustomizationItemReport] = Field(default_factory=list)
@@ -120,6 +122,7 @@ class CustomizationBudgetReport(BaseModel):
     budget_tokens: int = 20000
     usage_ratio: float = 0.0
     over_budget_initially: bool = False
+    lazy_count: int = 0
     demoted_count: int = 0
     excluded_count: int = 0
     categories: list[CustomizationCategorySummary] = Field(default_factory=list)
@@ -132,6 +135,7 @@ class GovernedCustomizations(BaseModel):
     memory_text: str = ""
     rules_text: str = ""
     skills_text: str = ""
+    lazy_mcp_text: str = ""
     active_tool_names: list[str] = Field(default_factory=list)
     items: list[CustomizationItem] = Field(default_factory=list)
 
@@ -160,17 +164,31 @@ class CustomizationGovernor:
     ) -> GovernedCustomizations:
         working: list[CustomizationItem] = []
         for raw in items:
-            orig = raw.original_tokens if raw.original_tokens > 0 else estimate_tokens(raw.content)
-            working.append(
-                raw.model_copy(
-                    update={
-                        "original_tokens": orig,
-                        "tokens": orig,
-                        "status": CustomizationStatus.INCLUDED,
-                        "reason": "",
-                    }
+            if raw.status == CustomizationStatus.LAZY:
+                pointer_tokens = estimate_tokens(raw.content)
+                orig = raw.original_tokens if raw.original_tokens > 0 else pointer_tokens
+                working.append(
+                    raw.model_copy(
+                        update={
+                            "original_tokens": orig,
+                            "tokens": pointer_tokens,
+                            "status": CustomizationStatus.LAZY,
+                            "reason": raw.reason or "按需懒加载（仅注入轻量目录索引）",
+                        }
+                    )
                 )
-            )
+            else:
+                orig = raw.original_tokens if raw.original_tokens > 0 else estimate_tokens(raw.content)
+                working.append(
+                    raw.model_copy(
+                        update={
+                            "original_tokens": orig,
+                            "tokens": orig,
+                            "status": CustomizationStatus.INCLUDED,
+                            "reason": "",
+                        }
+                    )
+                )
 
         total_tokens = sum(item.tokens for item in working)
         over_budget_initially = total_tokens > self.budget_tokens
@@ -233,6 +251,7 @@ class CustomizationGovernor:
                     ratio=round(cat_tokens / self.budget_tokens, 6) if self.budget_tokens else 0.0,
                     count=len(cat_items),
                     included_count=sum(1 for i in cat_items if i.status == CustomizationStatus.INCLUDED),
+                    lazy_count=sum(1 for i in cat_items if i.status == CustomizationStatus.LAZY),
                     demoted_count=sum(1 for i in cat_items if i.status == CustomizationStatus.DEMOTED_TO_POINTER),
                     excluded_count=sum(1 for i in cat_items if i.status == CustomizationStatus.EXCLUDED),
                     items=[
@@ -260,6 +279,7 @@ class CustomizationGovernor:
             budget_tokens=self.budget_tokens,
             usage_ratio=round(used_tokens / self.budget_tokens, 6) if self.budget_tokens else 0.0,
             over_budget_initially=over_budget_initially,
+            lazy_count=sum(1 for i in working if i.status == CustomizationStatus.LAZY),
             demoted_count=sum(1 for i in working if i.status == CustomizationStatus.DEMOTED_TO_POINTER),
             excluded_count=sum(1 for i in working if i.status == CustomizationStatus.EXCLUDED),
             categories=categories,
@@ -286,11 +306,27 @@ class CustomizationGovernor:
             and i.status != CustomizationStatus.EXCLUDED
             and i.content.strip()
         ]
+        lazy_by_group: dict[str, list[str]] = {}
+        for i in working:
+            if (
+                i.category in (CustomizationCategory.BUILTIN_TOOLS, CustomizationCategory.MCP_TOOLS)
+                and i.status == CustomizationStatus.LAZY
+                and i.content.strip()
+            ):
+                if i.category == CustomizationCategory.BUILTIN_TOOLS:
+                    group_key = "builtin"
+                else:
+                    group_key = i.source_path.removeprefix("mcp:").strip() or "mcp"
+                lazy_by_group.setdefault(group_key, []).append(i.content.strip())
+        lazy_sections = [
+            f"- {group}: " + ", ".join(lines)
+            for group, lines in lazy_by_group.items()
+        ]
         active_tool_names = [
             i.name
             for i in working
             if i.category in (CustomizationCategory.BUILTIN_TOOLS, CustomizationCategory.MCP_TOOLS)
-            and i.status != CustomizationStatus.EXCLUDED
+            and i.status == CustomizationStatus.INCLUDED
         ]
 
         return GovernedCustomizations(
@@ -298,6 +334,7 @@ class CustomizationGovernor:
             memory_text="\n\n".join(memory_parts),
             rules_text="\n\n".join(rules_parts),
             skills_text="\n".join(skills_parts),
+            lazy_mcp_text="\n\n".join(lazy_sections),
             active_tool_names=active_tool_names,
             items=working,
         )

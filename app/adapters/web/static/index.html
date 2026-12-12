@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f8f8fb">
+  <meta name="theme-color" content="#0b1020">
   <title>MyAgent</title>
-  <link rel="stylesheet" href="/styles.css">
-  <script src="/chat.js" defer></script>
+  <link rel="stylesheet" href="/styles.css?v=glass-2026">
+  <script type="module" src="/chat.js"></script>
 </head>
 <body>
   <!-- Brand marks from https://github.com/lobehub/lobe-icons
@@ -69,6 +69,9 @@
         </button>
         <h1 id="chat-title">新对话</h1>
         <div class="header-actions">
+          <button class="side-toggle-button" id="open-auth" type="button" aria-haspopup="dialog" title="账号登录、邮箱注册与密码管理" hidden>
+            <span id="auth-button-label">登录 / 注册</span>
+          </button>
           <button class="side-toggle-button" id="open-customizations" type="button" aria-haspopup="dialog" title="查看 Customizations Token 预算与自动降级明细">
             <span>扩展预算</span>
           </button>
@@ -89,6 +92,7 @@
 
       <div class="composer-area content-width">
         <p class="error" id="error" role="alert" hidden></p>
+        <div class="steer-queue" id="steer-queue" aria-label="排队等待注入的引导消息" hidden></div>
         <form class="composer" id="composer">
           <div class="quote-bar" id="quote-bar" hidden>
             <div class="quote-bar-body">
@@ -97,9 +101,14 @@
             </div>
             <button class="quote-clear" id="clear-quote" type="button" aria-label="移除引用">×</button>
           </div>
+          <div class="pending-files" id="pending-files" aria-label="待发送附件" hidden></div>
+          <input id="file-input" type="file" multiple hidden>
           <label class="sr-only" for="prompt">消息</label>
-          <textarea id="prompt" name="prompt" rows="2" placeholder="输入一条消息…" aria-describedby="keyboard-hint" required></textarea>
+          <textarea id="prompt" name="prompt" rows="2" placeholder="输入一条消息，拖拽文件或 Ctrl+V 粘贴截图…" aria-describedby="keyboard-hint"></textarea>
           <div class="composer-footer">
+            <button class="attach-trigger" id="attach-file" type="button" aria-label="上传文件或图片" title="上传文件 / 表格 / 图片（也支持拖拽或 Ctrl+V 粘贴截图）">
+              <span aria-hidden="true">📎</span>
+            </button>
             <div class="context-usage" id="context-usage">
               <button class="context-trigger" id="context-trigger" type="button" aria-label="上下文使用量" aria-expanded="false" aria-controls="context-popover">
                 <span class="context-ring" id="context-ring" aria-hidden="true"></span>
@@ -140,59 +149,167 @@
                 </section>
               </div>
             </div>
+            <button class="thinking-toggle" id="thinking-toggle" type="button" aria-pressed="false" title="开启或关闭深度思考链（Qwen / DeepSeek / GLM）">
+              <span class="thinking-dot" aria-hidden="true"></span>
+              <span>深度思考</span>
+            </button>
+            <div class="picker-control execution-control" id="execution-control">
+              <button class="model-trigger exec-trigger" id="execution-trigger" type="button" aria-expanded="false" aria-controls="execution-panel" data-mode="request_review" title="配置本会话的命令执行环境与权限模式">
+                <span class="exec-trigger-icon" id="execution-trigger-icon" aria-hidden="true">☁️</span>
+                <span class="model-trigger-label" id="execution-trigger-label">Request Review</span>
+                <span class="chevron" aria-hidden="true"></span>
+              </button>
+              <section class="model-panel execution-panel" id="execution-panel" aria-labelledby="execution-panel-title" hidden>
+                <header class="model-panel-header exec-panel-header">
+                  <div>
+                    <h2 id="execution-panel-title">本会话环境与权限</h2>
+                    <span class="exec-panel-sub">This Conversation</span>
+                  </div>
+                  <button class="exec-refresh-btn" id="execution-refresh" type="button" title="刷新沙箱与本地 Runner 状态">刷新</button>
+                </header>
+                <div class="exec-section">
+                  <div class="exec-section-label">工作环境</div>
+                  <div class="exec-options" id="execution-target-options"></div>
+                  <div class="runner-pair-bar" id="runner-pair-bar">
+                    <button class="exec-link-btn" id="runner-pair-btn" type="button">生成本地连接命令</button>
+                    <button class="exec-link-btn danger" id="runner-disconnect-btn" type="button" hidden>断开本地连接</button>
+                    <a class="exec-link-btn" id="runner-download-link" href="/api/runner/script" download="myagent_runner.py">下载 runner 脚本</a>
+                  </div>
+                  <div class="runner-pair-box" id="runner-pair-box" hidden>
+                    <div class="runner-pair-header">
+                      <span id="runner-pair-hint">在本地电脑终端运行（10 分钟内有效）：</span>
+                      <button class="exec-copy-btn" id="runner-copy-cmd" type="button">复制命令</button>
+                    </div>
+                    <pre class="runner-pair-cmd"><code id="runner-pair-code"></code></pre>
+                  </div>
+                </div>
+                <div class="exec-section">
+                  <div class="exec-section-label">权限模式</div>
+                  <div class="exec-options" id="execution-mode-options"></div>
+                  <div class="exec-prefixes-row" id="execution-prefixes-row" hidden>
+                    <span class="exec-prefixes-label" id="execution-prefixes-label"></span>
+                    <button class="exec-link-btn" id="execution-clear-prefixes" type="button">清空信任前缀</button>
+                  </div>
+                </div>
+                <div class="exec-notice" id="execution-notice" hidden>
+                  <span class="exec-notice-icon" aria-hidden="true">ⓘ</span>
+                  <span id="execution-notice-text"></span>
+                </div>
+              </section>
+            </div>
             <span id="keyboard-hint"><kbd>Enter</kbd> 发送 <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
-            <button class="send" id="send" type="submit" disabled>发送</button>
+            <div class="composer-actions">
+              <button class="stop-compact-btn" id="stop-stream" type="button" title="停止当前回复生成" hidden>■ 停止</button>
+              <button class="send" id="send" type="submit" disabled>发送</button>
+            </div>
           </div>
         </form>
       </div>
     </main>
 
-    <aside class="side-panel" id="side-panel" aria-label="侧边追问" hidden>
-      <header class="side-header">
-        <div class="side-header-title">
-          <h2>Side Question</h2>
-          <span class="side-badge">独立分支落盘 · 只读工具 · 禁 remember</span>
-        </div>
-        <div class="side-header-actions">
-          <button class="side-action-btn" id="clear-side" type="button" title="新开一个独立的侧边分支">新分支</button>
-          <button class="icon-button side-close" id="close-side" type="button" aria-label="关闭侧边追问">×</button>
+    <aside class="side-panel" id="side-panel" aria-label="右侧工作区" hidden>
+      <div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整右侧工作区宽度" tabindex="0" title="左右拖动调整宽度，双击恢复默认"></div>
+      <header class="right-tab-bar">
+        <div class="right-tabs" id="right-tabs" role="tablist" aria-label="右侧多视图与标签页"></div>
+        <div class="right-tab-actions">
+          <button class="icon-button right-tab-add" id="new-side-tab" type="button" title="新建侧边追问分支" aria-label="新建侧边追问分支">+</button>
+          <button class="icon-button right-tab-add" id="toggle-side-fullscreen" type="button" title="全屏 / 还原右侧工作区" aria-label="全屏或还原右侧工作区" aria-pressed="false">⛶</button>
+          <button class="icon-button side-close" id="close-side" type="button" aria-label="关闭右侧工作区">×</button>
         </div>
       </header>
 
-      <div class="side-branch-bar" id="side-branch-bar">
-        <label class="sr-only" for="side-branch-select">切换侧边分支</label>
-        <select class="side-branch-select" id="side-branch-select" aria-label="切换侧边分支">
-          <option value="">新分支（未落盘）</option>
-        </select>
-        <button class="side-action-btn side-delete-btn" id="delete-side-branch" type="button" title="删除当前侧边分支" hidden>删除</button>
-      </div>
-
-      <div class="side-quote-card" id="side-quote-card" hidden>
-        <div class="side-quote-body">
-          <span class="quote-bar-label">引用片段</span>
-          <p class="side-quote-text" id="side-quote-text"></p>
-        </div>
-        <button class="quote-clear" id="clear-side-quote" type="button" aria-label="清除侧边引用">×</button>
-      </div>
-
-      <div class="side-viewport" id="side-viewport">
-        <div class="side-empty" id="side-empty">
-          <p>在主对话中选中任意文字，点击 <strong>Side Question</strong>、按 <kbd>Ctrl+E</kbd> 或输入 <code>/btw 问题</code> 即可在这里独立追问。</p>
-          <p class="side-empty-sub">可见主对话历史并支持只读检索工具；记录单独分支落盘，绝不写回主会话或长期记忆。</p>
-        </div>
-        <section class="side-conversation" id="side-conversation" aria-label="侧边追问消息" hidden></section>
-      </div>
-
-      <div class="side-composer-area">
-        <p class="error" id="side-error" role="alert" hidden></p>
-        <form class="side-composer" id="side-form">
-          <label class="sr-only" for="side-prompt">侧边追问内容</label>
-          <textarea id="side-prompt" rows="2" placeholder="针对选中片段继续追问…" required></textarea>
-          <div class="side-composer-footer">
-            <span class="side-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
-            <button class="send" id="side-send" type="submit" disabled>发送</button>
+      <div class="right-view artifacts-overview-view" id="artifacts-overview-view" hidden>
+        <div class="right-view-toolbar">
+          <div class="right-view-heading">
+            <h2>产物概览</h2>
+            <span class="right-view-sub" id="overview-count">本会话全部上传与生成文件</span>
           </div>
-        </form>
+          <button class="side-action-btn" id="refresh-artifacts" type="button">刷新</button>
+        </div>
+        <p class="error preview-error" id="overview-error" role="alert" hidden></p>
+        <div class="right-view-body" id="overview-body"></div>
+      </div>
+
+      <div class="right-view changes-view" id="changes-view" hidden>
+        <div class="right-view-toolbar">
+          <div class="right-view-heading">
+            <h2>文件变更</h2>
+            <div class="diff-totals" id="changes-totals">
+              <span class="diff-stat-add" id="changes-total-add">+0</span>
+              <span class="diff-stat-del" id="changes-total-del">-0</span>
+            </div>
+          </div>
+          <button class="side-action-btn" id="refresh-changes" type="button">刷新</button>
+        </div>
+        <p class="error preview-error" id="changes-error" role="alert" hidden></p>
+        <div class="right-view-body" id="changes-body" tabindex="0"></div>
+      </div>
+
+      <div class="right-view side-chat-view" id="side-chat-view">
+        <div class="side-sub-header">
+          <div class="side-header-title">
+            <h2>Side Question</h2>
+            <span class="side-badge">独立分支落盘 · 只读工具 · 禁 remember</span>
+          </div>
+          <div class="side-header-actions">
+            <button class="side-action-btn" id="clear-side" type="button" title="新开一个独立的侧边分支">新分支</button>
+          </div>
+        </div>
+
+        <div class="side-branch-bar" id="side-branch-bar">
+          <label class="sr-only" for="side-branch-select">切换侧边分支</label>
+          <select class="side-branch-select" id="side-branch-select" aria-label="切换侧边分支">
+            <option value="">新分支（未落盘）</option>
+          </select>
+          <button class="side-action-btn side-delete-btn" id="delete-side-branch" type="button" title="删除当前侧边分支" hidden>删除</button>
+        </div>
+
+        <div class="side-quote-card" id="side-quote-card" hidden>
+          <div class="side-quote-body">
+            <span class="quote-bar-label" id="side-quote-label">引用片段</span>
+            <p class="side-quote-text" id="side-quote-text"></p>
+          </div>
+          <button class="quote-clear" id="clear-side-quote" type="button" aria-label="清除侧边引用">×</button>
+        </div>
+
+        <div class="side-viewport" id="side-viewport">
+          <div class="side-empty" id="side-empty">
+            <p>在主对话或右侧文件预览中选中任意文字（或表格行），点击 <strong>Side Question</strong>、按 <kbd>Ctrl+E</kbd> 或输入 <code>/btw 问题</code> 即可独立追问。</p>
+            <p class="side-empty-sub">可见主对话历史并支持只读检索与文件分页读取工具；记录单独分支落盘，绝不写回主会话或长期记忆。</p>
+          </div>
+          <section class="side-conversation" id="side-conversation" aria-label="侧边追问消息" hidden></section>
+        </div>
+
+        <div class="side-composer-area">
+          <p class="error" id="side-error" role="alert" hidden></p>
+          <form class="side-composer" id="side-form">
+            <label class="sr-only" for="side-prompt">侧边追问内容</label>
+            <textarea id="side-prompt" rows="2" placeholder="针对选中片段继续追问…" required></textarea>
+            <div class="side-composer-footer">
+              <span class="side-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行</span>
+              <button class="send" id="side-send" type="submit" disabled>发送</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="right-view file-preview-view" id="file-preview-view" hidden>
+        <div class="preview-toolbar" id="preview-toolbar">
+          <div class="preview-meta">
+            <button class="side-action-btn preview-back-btn" id="preview-back-overview" type="button" title="返回产物列表">← 概览</button>
+            <span class="preview-icon" id="preview-icon" aria-hidden="true">📄</span>
+            <div class="preview-title-wrap">
+              <strong class="preview-filename" id="preview-filename">文件预览</strong>
+              <span class="preview-submeta" id="preview-submeta"></span>
+            </div>
+          </div>
+          <div class="preview-actions">
+            <button class="side-action-btn" id="preview-clear-rows" type="button" hidden>清除选行</button>
+            <button class="side-action-btn preview-download-btn" id="preview-download" type="button">下载</button>
+          </div>
+        </div>
+        <p class="error preview-error" id="preview-error" role="alert" hidden></p>
+        <div class="preview-body" id="preview-body" tabindex="0"></div>
       </div>
     </aside>
   </div>
@@ -291,6 +408,148 @@
         <div class="customizations-alerts" id="customizations-alerts" hidden></div>
         <p class="error" id="customizations-error" role="alert" hidden></p>
         <div class="customizations-categories" id="customizations-categories"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="model-dialog auth-dialog" id="auth-dialog" aria-labelledby="auth-dialog-title">
+    <div class="auth-shell">
+      <header class="auth-header">
+        <div>
+          <h2 id="auth-dialog-title">账号与安全</h2>
+          <p class="field-note" id="auth-subtitle">使用用户名密码登录，或通过邮箱验证码注册与找回密码（暂不支持手机号注册）。</p>
+        </div>
+        <button class="icon-button side-close" id="close-auth" type="button" aria-label="关闭账号窗口">×</button>
+      </header>
+
+      <div class="auth-guest-view" id="auth-guest-view">
+        <div class="auth-tabs" role="tablist" aria-label="认证方式">
+          <button class="auth-tab" id="auth-tab-login" type="button" role="tab" aria-selected="true" data-auth-tab="login">登录</button>
+          <button class="auth-tab" id="auth-tab-register" type="button" role="tab" aria-selected="false" data-auth-tab="register">邮箱注册</button>
+          <button class="auth-tab" id="auth-tab-reset" type="button" role="tab" aria-selected="false" data-auth-tab="reset">忘记密码</button>
+        </div>
+
+        <p class="error" id="auth-error" role="alert" hidden></p>
+        <p class="auth-success" id="auth-success" role="status" hidden></p>
+
+        <form class="model-form auth-form" id="auth-login-form">
+          <label>
+            用户名
+            <input id="login-username" type="text" minlength="3" maxlength="32" autocomplete="username" placeholder="请输入用户名" required>
+          </label>
+          <label>
+            密码
+            <input id="login-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" placeholder="请输入密码" required>
+          </label>
+          <div class="auth-form-footer">
+            <button class="auth-link" id="goto-forgot" type="button">忘记密码？</button>
+            <button class="send" id="login-submit" type="submit">登录</button>
+          </div>
+        </form>
+
+        <form class="model-form auth-form" id="auth-register-form" hidden>
+          <label id="reg-invite-field" hidden>
+            邀请码（请联系管理员获取）
+            <input id="reg-invite-code" type="text" maxlength="32" autocomplete="off" placeholder="例如 MYA-XXXX-XXXX">
+          </label>
+          <label>
+            用户名（3~32 位字母/数字/下划线）
+            <input id="reg-username" type="text" minlength="3" maxlength="32" autocomplete="username" placeholder="例如 alice_01" required>
+          </label>
+          <label>
+            电子邮箱（仅支持邮箱注册）
+            <div class="auth-code-row">
+              <input id="reg-email" type="email" autocomplete="email" placeholder="name@example.com" required>
+              <button class="side-action-btn" id="reg-send-code" type="button">发送验证码</button>
+            </div>
+          </label>
+          <label>
+            邮箱验证码（6 位数字）
+            <input id="reg-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入邮箱收到的 6 位验证码" required>
+          </label>
+          <label>
+            设置密码（至少 8 位）
+            <input id="reg-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位字符" required>
+          </label>
+          <div class="auth-form-footer">
+            <span></span>
+            <button class="send" id="reg-submit" type="submit">注册并登录</button>
+          </div>
+        </form>
+
+        <form class="model-form auth-form" id="auth-reset-form" hidden>
+          <label>
+            注册邮箱
+            <div class="auth-code-row">
+              <input id="reset-email" type="email" autocomplete="email" placeholder="输入注册时使用的邮箱" required>
+              <button class="side-action-btn" id="reset-send-code" type="button">发送重置码</button>
+            </div>
+          </label>
+          <label>
+            邮箱重置验证码（6 位数字）
+            <input id="reset-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入邮箱收到的 6 位验证码" required>
+          </label>
+          <label>
+            新密码（至少 8 位）
+            <input id="reset-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="设置新密码" required>
+          </label>
+          <div class="auth-form-footer">
+            <button class="auth-link" id="back-to-login" type="button">返回登录</button>
+            <button class="send" id="reset-submit" type="submit">重置密码</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="auth-user-view" id="auth-user-view" hidden>
+        <div class="auth-profile-card">
+          <div class="auth-profile-row"><span>当前用户</span><strong id="auth-profile-username">-</strong></div>
+          <div class="auth-profile-row"><span>绑定邮箱</span><span id="auth-profile-email">-</span></div>
+        </div>
+        <p class="error" id="auth-account-error" role="alert" hidden></p>
+        <p class="auth-success" id="auth-account-success" role="status" hidden></p>
+        <form class="model-form auth-form" id="auth-change-pw-form">
+          <label>
+            原密码
+            <input id="change-old-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required>
+          </label>
+          <label>
+            新密码（至少 8 位）
+            <input id="change-new-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
+          </label>
+          <div class="auth-form-footer">
+            <button class="send danger-button" id="auth-logout-btn" type="button">退出登录</button>
+            <button class="send" id="change-pw-submit" type="submit">修改密码</button>
+          </div>
+        </form>
+
+        <section class="invite-admin-section" id="auth-invite-admin" aria-labelledby="invite-admin-title" hidden>
+          <div class="invite-admin-header">
+            <div>
+              <h3 id="invite-admin-title">注册邀请码管理（管理员）</h3>
+              <p class="field-note">仅新用户注册需要邀请码，已注册老用户不受影响。</p>
+            </div>
+            <button class="side-action-btn" id="invite-refresh-btn" type="button">刷新</button>
+          </div>
+          <p class="error" id="invite-error" role="alert" hidden></p>
+          <p class="auth-success" id="invite-success" role="status" hidden></p>
+          <form class="model-form invite-create-form" id="invite-create-form">
+            <div class="invite-create-grid">
+              <label>
+                可用次数
+                <input id="invite-max-uses" type="number" min="1" max="1000" value="1" required>
+              </label>
+              <label>
+                有效天数（留空不过期）
+                <input id="invite-expire-days" type="number" min="1" max="3650" placeholder="例如 7">
+              </label>
+            </div>
+            <div class="auth-code-row">
+              <input id="invite-note" type="text" maxlength="120" placeholder="备注（可选，例如：给小明内测）">
+              <button class="send" id="invite-create-submit" type="submit">生成邀请码</button>
+            </div>
+          </form>
+          <div class="invite-list" id="invite-list" aria-live="polite"></div>
+        </section>
       </div>
     </div>
   </dialog>

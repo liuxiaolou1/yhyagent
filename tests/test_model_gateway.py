@@ -39,6 +39,12 @@ def _make_settings(*, rpm: int = 60) -> Settings:
                 base_url="https://api.deepseek.example.com/v1",
                 default_model="deepseek-chat",
             ),
+            "glm": ProviderEndpoint(
+                name="glm",
+                api_key="sk-glm-test",
+                base_url="https://open.bigmodel.example.com/api/paas/v4",
+                default_model="glm-4.5",
+            ),
             "openai": ProviderEndpoint(
                 name="openai",
                 api_key="",
@@ -476,6 +482,296 @@ class TestModelGatewayAndSwitching(unittest.TestCase):
             self.assertIn("MODEL_UNAVAILABLE", bad_raw)
             sess_after = client.get("/api/sessions/stream_live").json()
             self.assertFalse(any(m["content"] == "测坏模型" for m in sess_after["messages"]))
+
+    def test_reasoning_sse_streaming_and_think_tag_split(self) -> None:
+        """验证 SSE delta.reasoning_content 与跨分片 <think>...</think> 流式拆离及会话持久化。"""
+        mode = {"current": "reasoning_content"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            self.assertTrue(body.get("stream"))
+            if mode["current"] == "reasoning_content":
+                sse_body = (
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"reasoning_content":"先检查输入，"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"reasoning_content":"再给出结论。"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"content":"答案是 42。"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                )
+            else:
+                sse_body = (
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"content":"<thi"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"content":"nk>第一步拆解"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"content":"，第二步验证</thi"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{"content":"nk>\\n\\n最终正文输出"}}]}\n\n'
+                    'data: {"model":"qwen-plus","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse_body.encode("utf-8"))
+
+        def _parse_sse(raw: str) -> list[tuple[str, dict]]:
+            parsed: list[tuple[str, dict]] = []
+            for frame in raw.split("\n\n"):
+                if not frame.strip():
+                    continue
+                ev = ""
+                dt = ""
+                for line in frame.splitlines():
+                    if line.startswith("event:"):
+                        ev = line[6:].strip()
+                    elif line.startswith("data:"):
+                        dt += line[5:].strip()
+                parsed.append((ev, json.loads(dt)))
+            return parsed
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            gateway = ModelGateway(
+                settings=_make_settings(),
+                default_provider="dashscope",
+                offline=False,
+                usage_store=LocalFileUsageStore(base, user_id="yhy"),
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            )
+            service = AgentService(
+                model_client=gateway,
+                session_store=InMemorySessionStore(),
+                tool_reviewer=PolicyToolReviewer(),
+                user_id="yhy",
+            )
+            client = TestClient(create_app(service, gateway.default_label, gateway=gateway))
+
+            # 1. 原生 delta.reasoning_content
+            with client.stream(
+                "POST",
+                "/api/sessions/think_rc/messages/stream",
+                json={"content": "宇宙的终极答案是什么？", "provider": "dashscope", "model": "qwen-plus", "enable_thinking": True},
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                events = _parse_sse("".join(resp.iter_text()))
+
+            reasonings = [d["content"] for n, d in events if n == "reasoning"]
+            deltas = [d["content"] for n, d in events if n == "delta"]
+            self.assertEqual("".join(reasonings), "先检查输入，再给出结论。")
+            self.assertEqual("".join(deltas), "答案是 42。")
+            self.assertEqual(events[-1][0], "done")
+
+            detail = client.get("/api/sessions/think_rc").json()
+            self.assertEqual(detail["messages"][-1]["reasoning"], "先检查输入，再给出结论。")
+            self.assertEqual(detail["messages"][-1]["content"], "答案是 42。")
+
+            # 2. 跨分片 <think>...</think> 状态机拆离（正文绝不残留标签）
+            mode["current"] = "think_tag"
+            with client.stream(
+                "POST",
+                "/api/sessions/think_tag/messages/stream",
+                json={"content": "分析一下", "provider": "dashscope", "model": "qwen-plus", "enable_thinking": True},
+            ) as resp2:
+                self.assertEqual(resp2.status_code, 200)
+                events2 = _parse_sse("".join(resp2.iter_text()))
+
+            r2 = "".join(d["content"] for n, d in events2 if n == "reasoning")
+            c2 = "".join(d["content"] for n, d in events2 if n == "delta")
+            self.assertEqual(r2, "第一步拆解，第二步验证")
+            self.assertEqual(c2.strip(), "最终正文输出")
+            self.assertNotIn("<think>", c2)
+            self.assertNotIn("</think>", c2)
+
+            detail2 = client.get("/api/sessions/think_tag").json()
+            self.assertEqual(detail2["messages"][-1]["reasoning"], "第一步拆解，第二步验证")
+            self.assertEqual(detail2["messages"][-1]["content"], "最终正文输出")
+
+    def test_thinking_vendor_params_and_same_turn_tool_call_reasoning_serialization(self) -> None:
+        """验证各厂商思考参数映射，以及跨轮历史省略 reasoning、同轮工具调用保留 reasoning_content。"""
+        seen_bodies: list[dict] = []
+        tool_cycle = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            model = body.get("model", "")
+
+            # 触发工具调用的会话场景：首轮先调用 remember 并携带 reasoning_content，第二轮给出最终答复
+            last_user = next((m.get("content", "") for m in reversed(body["messages"]) if m.get("role") == "user"), "")
+            if last_user == "请记住我喜欢咖啡":
+                tool_cycle["n"] += 1
+                if tool_cycle["n"] == 1:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "model": model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "reasoning_content": "本轮工具前思考：需要调用 remember",
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_r1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "remember",
+                                                    "arguments": json.dumps({"content": "用户喜欢咖啡", "scope": "profile"}),
+                                                },
+                                            }
+                                        ],
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "已为你记住喜欢咖啡。",
+                                    "reasoning_content": "工具执行成功，整理回复",
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+
+            return httpx.Response(
+                200,
+                json={
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": f"ok:{model}",
+                                "reasoning_content": "上一轮旧思考内容",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            from app.adapters.tools import RememberTool
+
+            base = Path(tmpdir)
+            mem_store = InMemoryMemoryStore(user_id="yhy")
+            gateway = ModelGateway(
+                settings=_make_settings(),
+                default_provider="dashscope",
+                offline=False,
+                usage_store=LocalFileUsageStore(base, user_id="yhy"),
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            )
+            service = AgentService(
+                model_client=gateway,
+                session_store=InMemorySessionStore(),
+                tool_reviewer=PolicyToolReviewer(),
+                tools=[RememberTool(mem_store, user_id="yhy")],
+                user_id="yhy",
+                memory_store=mem_store,
+            )
+            client = TestClient(create_app(service, gateway.default_label, gateway=gateway))
+
+            # 1. DashScope: enable_thinking True / False / None
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp1/messages",
+                    json={"content": "hi", "provider": "dashscope", "model": "qwen-plus", "enable_thinking": True},
+                ).status_code,
+                200,
+            )
+            self.assertIs(seen_bodies[-1].get("enable_thinking"), True)
+
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp1/messages",
+                    json={"content": "hi2", "provider": "dashscope", "model": "qwen-plus", "enable_thinking": False},
+                ).status_code,
+                200,
+            )
+            self.assertIs(seen_bodies[-1].get("enable_thinking"), False)
+
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp1/messages",
+                    json={"content": "hi3", "provider": "dashscope", "model": "qwen-plus"},
+                ).status_code,
+                200,
+            )
+            self.assertNotIn("enable_thinking", seen_bodies[-1])
+
+            # 2. GLM: thinking: {"type": "enabled" | "disabled"}
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp2/messages",
+                    json={"content": "hi glm", "provider": "glm", "model": "glm-4.5", "enable_thinking": True},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(seen_bodies[-1].get("thinking"), {"type": "enabled"})
+
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp2/messages",
+                    json={"content": "hi glm off", "provider": "glm", "model": "glm-4.5", "enable_thinking": False},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(seen_bodies[-1].get("thinking"), {"type": "disabled"})
+
+            # 3. DeepSeek: deepseek-chat 注入 thinking；deepseek-reasoner 原生推理不误传 disabled
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp3/messages",
+                    json={"content": "hi ds", "provider": "deepseek", "model": "deepseek-chat", "enable_thinking": True},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(seen_bodies[-1].get("thinking"), {"type": "enabled"})
+
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/vp3/messages",
+                    json={"content": "hi r1", "provider": "deepseek", "model": "deepseek-reasoner", "enable_thinking": False},
+                ).status_code,
+                200,
+            )
+            self.assertNotIn("thinking", seen_bodies[-1])
+
+            # 4. 跨轮历史省略 reasoning + 同轮工具调用中间消息保留 reasoning_content
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/ser_s1/messages",
+                    json={"content": "第一轮闲聊", "provider": "deepseek", "model": "deepseek-chat", "enable_thinking": True},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/sessions/ser_s1/messages",
+                    json={"content": "请记住我喜欢咖啡", "provider": "deepseek", "model": "deepseek-chat", "enable_thinking": True},
+                ).status_code,
+                200,
+            )
+            # 最后一次请求是 Turn 2 执行完 remember 工具后的二次模型调用
+            followup_messages = seen_bodies[-1]["messages"]
+            # 第一轮历史 assistant 消息（无 tool_calls，位于最后一条 user 之前）不能带 reasoning_content
+            hist_assistants = [m for m in followup_messages if m.get("role") == "assistant" and not m.get("tool_calls")]
+            self.assertEqual(len(hist_assistants), 1)
+            self.assertNotIn("reasoning_content", hist_assistants[0])
+            # 同轮中间带 tool_calls 的 assistant 消息必须保留 reasoning_content
+            tool_assistants = [m for m in followup_messages if m.get("role") == "assistant" and m.get("tool_calls")]
+            self.assertEqual(len(tool_assistants), 1)
+            self.assertEqual(tool_assistants[0].get("reasoning_content"), "本轮工具前思考：需要调用 remember")
 
 
 if __name__ == "__main__":

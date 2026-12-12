@@ -1,13 +1,37 @@
-"""工具适配层：具体业务工具实现（实现领域层 Tool 抽象）。"""
+"""工具适配层：具体业务工具实现（实现领域层 Tool 抽象）与命令执行器后端。"""
 
 from .builtin import (
     DeleteOrderTool,
+    FetchWebpageTool,
     LoadSkillTool,
     QueryOrderTool,
+    ReadUploadedFileTool,
     RememberTool,
+    SaveArtifactFileTool,
+    SaveDownloadFileTool,
     SearchMemoryTool,
     TavilySearchTool,
+    WebSearchTool,
     build_default_tools,
+)
+from .command_router import CompositeCommandExecutor, RunCommandTool
+from .docker_sandbox import DockerSandboxExecutor
+from .host_executor import HostCommandExecutor
+from .runner_tunnel import RemoteLocalExecutor, RunnerConnection, RunnerPairingToken, RunnerRegistry
+from .shell_safety import (
+    build_sanitized_env,
+    build_shell_argv,
+    check_catastrophic_command,
+    decode_shell_output,
+    detect_available_shells,
+    encode_powershell_command,
+    extract_command_prefix,
+    is_safe_readonly_command,
+    matches_allowed_prefixes,
+    normalize_shell_name,
+    redact_secrets,
+    resolve_confined_cwd,
+    truncate_command_output,
 )
 
 __all__ = [
@@ -16,6 +40,32 @@ __all__ = [
     "RememberTool",
     "SearchMemoryTool",
     "LoadSkillTool",
+    "ReadUploadedFileTool",
+    "SaveArtifactFileTool",
+    "SaveDownloadFileTool",
     "TavilySearchTool",
+    "WebSearchTool",
+    "FetchWebpageTool",
+    "RunCommandTool",
+    "CompositeCommandExecutor",
+    "DockerSandboxExecutor",
+    "HostCommandExecutor",
+    "RemoteLocalExecutor",
+    "RunnerRegistry",
+    "RunnerConnection",
+    "RunnerPairingToken",
+    "build_sanitized_env",
+    "build_shell_argv",
+    "check_catastrophic_command",
+    "decode_shell_output",
+    "detect_available_shells",
+    "encode_powershell_command",
+    "extract_command_prefix",
+    "is_safe_readonly_command",
+    "matches_allowed_prefixes",
+    "normalize_shell_name",
+    "redact_secrets",
+    "resolve_confined_cwd",
+    "truncate_command_output",
     "build_default_tools",
 ]

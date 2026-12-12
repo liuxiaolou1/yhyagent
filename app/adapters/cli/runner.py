@@ -6,10 +6,13 @@ import argparse
 import asyncio
 import json
 import logging
+from pathlib import Path
 
+from app.adapters.mcp import McpClientManager
 from app.application import AgentService, TurnResult
 from app.bootstrap import build_agent_service as assemble_agent_service
 from app.config import Settings
+from app.domain import CommandPermissionMode, ExecutionTarget
 
 
 def setup_logging() -> None:
@@ -46,6 +49,18 @@ def parse_args() -> argparse.Namespace:
         "--approve-interactive",
         action="store_true",
         help="遇到高危工具时在终端交互式 y/N 审批（默认策略自动拒绝）",
+    )
+    parser.add_argument(
+        "--command-mode",
+        default=None,
+        choices=["request_review", "auto", "turbo"],
+        help="指定本会话命令权限模式（默认 request_review）",
+    )
+    parser.add_argument(
+        "--execution-target",
+        default=None,
+        choices=["cloud", "local"],
+        help="指定本会话命令执行目标环境（默认 cloud 云端 Docker 沙箱）",
     )
     return parser.parse_args()
 
@@ -104,24 +119,52 @@ async def _async_main(args: argparse.Namespace) -> None:
 
     print(f"=== MyAgent 启动 | 用户: {service.user_id} | 模型: {model_label} | 存储: {args.storage} ===")
 
-    if args.interactive:
-        session_id = args.session
-        print("进入交互模式，输入 exit/quit 退出。")
-        while True:
-            user_input = (await asyncio.to_thread(input, "\n你> ")).strip()
-            if not user_input:
-                continue
-            if user_input.lower() in ("exit", "quit"):
-                print(f"已退出，下次可用 --session {session_id} 继续对话。")
-                break
-            result = await service.run_turn(user_input, session_id=session_id)
-            session_id = result.session_id
-            _print_turn(result)
-        return
+    mcp_manager = None if args.offline else McpClientManager(base_dir=Path(".data"), user_id=service.user_id)
+    registered_mcp_tools: list[str] = []
+    cmd_mode = CommandPermissionMode(args.command_mode) if args.command_mode else None
+    exec_target = ExecutionTarget(args.execution_target) if args.execution_target else None
+    try:
+        if service.command_executor is not None:
+            await service.command_executor.startup()
+        if mcp_manager is not None:
+            mcp_tools = await mcp_manager.startup()
+            registered_mcp_tools = service.register_tools(mcp_tools)
 
-    prompt = args.prompt.strip() or "帮我处理异常订单 ORD-1001"
-    result = await service.run_turn(prompt, session_id=args.session)
-    _print_turn(result)
+        if args.interactive:
+            session_id = args.session
+            print("进入交互模式，输入 exit/quit 退出。")
+            while True:
+                user_input = (await asyncio.to_thread(input, "\n你> ")).strip()
+                if not user_input:
+                    continue
+                if user_input.lower() in ("exit", "quit"):
+                    print(f"已退出，下次可用 --session {session_id} 继续对话。")
+                    break
+                result = await service.run_turn(
+                    user_input,
+                    session_id=session_id,
+                    execution_target=exec_target,
+                    command_mode=cmd_mode,
+                )
+                session_id = result.session_id
+                _print_turn(result)
+            return
+
+        prompt = args.prompt.strip() or "帮我处理异常订单 ORD-1001"
+        result = await service.run_turn(
+            prompt,
+            session_id=args.session,
+            execution_target=exec_target,
+            command_mode=cmd_mode,
+        )
+        _print_turn(result)
+    finally:
+        if service.command_executor is not None:
+            await service.command_executor.shutdown()
+        if registered_mcp_tools:
+            service.unregister_tools(registered_mcp_tools)
+        if mcp_manager is not None:
+            await mcp_manager.shutdown()
 
 
 def run_cli() -> None:

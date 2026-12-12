@@ -313,6 +313,118 @@ class TestCustomizationsBudgetAndSkills(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cats["skills"]["items"][0]["name"], "sql-audit")
             self.assertGreaterEqual(data["demoted_count"], 1)
 
+    async def test_builtin_tools_eager_lazy_split_activation_and_side_chat_safety(self) -> None:
+        """5. 验证内置工具按 BUILTIN_EAGER_TOOLS 分为常用(eager)/不常用(lazy)、大幅降 Token、load_tools 动态激活及侧边安全隔离。"""
+        from app.config import ToolSettings
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            # 1) 对比全量常驻 vs 默认常用/不常用分级 Token 占用
+            svc_all, _ = build_agent_service(
+                Settings(tools=ToolSettings(builtin_eager_tools="*")),
+                offline=True,
+                storage="memory",
+                user_id="alice",
+                data_dir=base,
+            )
+            rep_all = await svc_all.get_customization_usage()
+            bt_all = next(c for c in rep_all.categories if c.category == CustomizationCategory.BUILTIN_TOOLS)
+            self.assertEqual(bt_all.lazy_count, 0)
+            self.assertNotIn("load_tools", {i.name for i in bt_all.items})
+
+            svc_lazy, _ = build_agent_service(
+                Settings(),
+                offline=True,
+                storage="memory",
+                user_id="alice",
+                data_dir=base,
+            )
+            rep_lazy = await svc_lazy.get_customization_usage()
+            bt_lazy = next(c for c in rep_lazy.categories if c.category == CustomizationCategory.BUILTIN_TOOLS)
+            self.assertGreaterEqual(bt_lazy.lazy_count, 5)
+            # 默认分级至少省掉 50% 内置工具 Schema Token
+            self.assertLess(bt_lazy.tokens, bt_all.tokens * 0.5)
+            by_name = {i.name: i for i in bt_lazy.items}
+            self.assertEqual(by_name["web_search"].status, CustomizationStatus.INCLUDED)
+            self.assertEqual(by_name["fetch_webpage"].status, CustomizationStatus.INCLUDED)
+            self.assertEqual(by_name["load_tools"].status, CustomizationStatus.INCLUDED)
+            self.assertEqual(by_name["remember"].status, CustomizationStatus.LAZY)
+            self.assertEqual(by_name["run_command"].status, CustomizationStatus.LAZY)
+
+            # 2) 主对话通过 load_tools 按需激活不常用内置工具（如 query_order），下一轮即可见完整 Schema 并持久化
+            class ActivateBuiltinModel:
+                def __init__(self) -> None:
+                    self.seen_tool_names: list[list[str]] = []
+                    self.seen_instructions: list[str] = []
+
+                async def generate(self, context: AgentContext) -> ModelResponse:
+                    self.seen_tool_names.append([t.name for t in context.tools])
+                    self.seen_instructions.append(context.instruction)
+                    tool_msgs = [m for m in context.messages if m.role.value == "tool"]
+                    if len(tool_msgs) == 0:
+                        return ModelResponse(
+                            content="我先按需激活查询订单工具。",
+                            tool_calls=[ToolCall(name="load_tools", arguments={"query": "订单"})],
+                        )
+                    if len(tool_msgs) == 1:
+                        return ModelResponse(
+                            content="已激活，现在查询订单。",
+                            tool_calls=[ToolCall(name="query_order", arguments={"order_id": "ORD-888"})],
+                        )
+                    return ModelResponse(content="订单查询完成。")
+
+            model = ActivateBuiltinModel()
+            svc_lazy.model_client = model
+            turn_res = await svc_lazy.run_turn("帮我查一下订单 ORD-888", session_id="lazy_builtin_s1")
+            self.assertEqual(turn_res.stopped_reason, "completed")
+            # 第 1 轮不暴露 query_order/run_command 完整 Schema，仅在指令目录列出
+            self.assertIn("load_tools", model.seen_tool_names[0])
+            self.assertNotIn("query_order", model.seen_tool_names[0])
+            self.assertNotIn("run_command", model.seen_tool_names[0])
+            self.assertIn("query_order(", model.seen_instructions[0])
+            self.assertNotIn("## 当前命令执行环境", model.seen_instructions[0])
+            # 第 2 轮已激活 query_order，完整 Schema 生效
+            self.assertIn("query_order", model.seen_tool_names[1])
+            sess = await svc_lazy.get_session("lazy_builtin_s1")
+            assert sess is not None
+            self.assertIn("query_order", sess.metadata.get("activated_mcp_tools", []))
+
+            # 3) /btw 侧边追问中 load_tools 绝不暴露或激活 remember / run_command / delete_order，但可激活只读 search_memory
+            class SideLazyModel:
+                def __init__(self) -> None:
+                    self.seen_tool_names: list[list[str]] = []
+                    self.seen_instructions: list[str] = []
+
+                async def generate(self, context: AgentContext) -> ModelResponse:
+                    self.seen_tool_names.append([t.name for t in context.tools])
+                    self.seen_instructions.append(context.instruction)
+                    tool_msgs = [m for m in context.messages if m.role.value == "tool"]
+                    if len(self.seen_tool_names) == 1:
+                        return ModelResponse(
+                            content="尝试在侧边激活工具。",
+                            tool_calls=[
+                                ToolCall(
+                                    name="load_tools",
+                                    arguments={"names": ["remember", "run_command", "delete_order", "search_memory"]},
+                                )
+                            ],
+                        )
+                    return ModelResponse(content=tool_msgs[-1].content)
+
+            side_model = SideLazyModel()
+            svc_lazy.model_client = side_model
+            side_res = await svc_lazy.run_side_turn("查一下历史记忆", parent_session_id="lazy_builtin_s1")
+            self.assertEqual(side_res.stopped_reason, "completed")
+            self.assertNotIn("remember(", side_model.seen_instructions[0])
+            self.assertNotIn("run_command(", side_model.seen_instructions[0])
+            self.assertNotIn("delete_order(", side_model.seen_instructions[0])
+            self.assertIn("search_memory(", side_model.seen_instructions[0])
+            # 第 2 轮仅激活了只读 search_memory，写入/高危工具绝未激活
+            self.assertIn("search_memory", side_model.seen_tool_names[1])
+            self.assertNotIn("remember", side_model.seen_tool_names[1])
+            self.assertNotIn("run_command", side_model.seen_tool_names[1])
+            self.assertNotIn("delete_order", side_model.seen_tool_names[1])
+
 
 if __name__ == "__main__":
     unittest.main()

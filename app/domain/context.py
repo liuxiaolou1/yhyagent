@@ -80,6 +80,7 @@ class AgentContext(BaseModel):
     user_id: str = "default"
     provider: str | None = None
     model: str | None = None
+    enable_thinking: bool | None = None
     instruction: str
     summary: str = ""
     memory_context: str = ""

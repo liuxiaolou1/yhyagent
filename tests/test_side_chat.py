@@ -227,6 +227,26 @@ class TestSideChatFastAPIEndpoints(unittest.TestCase):
             self.assertEqual(len(client.get("/api/sessions/main_api").json()["messages"]), main_count)
             self.assertEqual([s["id"] for s in client.get("/api/sessions").json()], ["main_api"])
 
+            # 验证跨会话严格隔离：另一个会话和新建空白会话(session_id=None)均不可列表或续写 main_api 的侧边分支
+            m2 = client.post("/api/sessions/main_api_2/messages", json={"content": "另一个独立会话"})
+            self.assertEqual(m2.status_code, 200)
+            self.assertEqual(client.get("/api/sessions/main_api_2/side-chats").json(), [])
+
+            for cross_session_id in ("main_api_2", None):
+                with client.stream(
+                    "POST",
+                    "/api/side-chat/stream",
+                    json={
+                        "question": "尝试跨会话续写侧边分支",
+                        "session_id": cross_session_id,
+                        "side_id": side_id,
+                    },
+                ) as cross_resp:
+                    self.assertEqual(cross_resp.status_code, 200)
+                    cross_raw = "".join(cross_resp.iter_text())
+                self.assertIn("event: error", cross_raw)
+                self.assertIn("INVALID_SIDE_CHAT", cross_raw)
+
             # 删除侧边分支
             deleted = client.delete(f"/api/side-chats/{side_id}")
             self.assertEqual(deleted.status_code, 200)

@@ -50,7 +50,18 @@ class InfraSettings(BaseModel):
 class ToolSettings(BaseModel):
     """外部工具与检索服务配置。"""
 
+    searxng_base_url: str = ""
     tavily_api_key: str = ""
+    web_search_cache_ttl: int = Field(default=900, ge=0)
+    web_fetch_timeout: float = Field(default=15.0, gt=0)
+    web_fetch_max_bytes: int = Field(default=2 * 1024 * 1024, ge=4096)
+    jina_reader_enabled: bool = True
+    builtin_eager_tools: str = "web_search,fetch_webpage"
+    amap_api_key: str = ""
+    amap_mcp_url: str = ""
+    amap_eager_tools: str = "maps_weather"
+    mcp_timeout: float = Field(default=20.0, gt=0)
+    myagent_mcp_token: str = ""
     mcp_dashscope_base_url: str = ""
     mineru_api_key: str = ""
     github_token: str = ""
@@ -86,6 +97,64 @@ class GatewaySettings(BaseModel):
     upstream_timeout: float = Field(default=60.0, gt=0)
 
 
+class AuthSettings(BaseModel):
+    """用户认证、JWT 令牌、PostgreSQL 用户库与 SMTP 邮件验证码配置。"""
+
+    enabled: bool = False
+    invite_code_required: bool = True
+    admin_emails: list[str] = Field(default_factory=list)
+    postgres_url: str = ""
+    jwt_secret: str = ""
+    jwt_expire_minutes: int = Field(default=1440, ge=5)
+    code_expire_minutes: int = Field(default=10, ge=1)
+    code_cooldown_seconds: int = Field(default=60, ge=0)
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_user: str = "yhy20050216@gmail.com"
+    smtp_password: str = ""
+    smtp_from_name: str = "MyAgent"
+
+    def is_admin_email(self, email: str) -> bool:
+        target = email.strip().lower()
+        return bool(target and target in {e.strip().lower() for e in self.admin_emails if e.strip()})
+
+
+class ShellSettings(BaseModel):
+    """命令执行、云端 Docker 沙箱与本地反向隧道 Runner 配置。"""
+
+    enabled: bool = True
+    sandbox_enabled: bool = True
+    sandbox_image: str = "myagent-sandbox:latest"
+    sandbox_memory: str = "512m"
+    sandbox_cpus: float = Field(default=1.0, gt=0)
+    sandbox_pids_limit: int = Field(default=96, ge=16)
+    sandbox_tmpfs_size: str = "128m"
+    sandbox_max_containers: int = Field(default=4, ge=1)
+    sandbox_max_per_user: int = Field(default=1, ge=1)
+    sandbox_idle_ttl_seconds: int = Field(default=600, ge=30)
+    sandbox_network: str = "none"
+
+    local_runner_enabled: bool = True
+    runner_token_ttl_seconds: int = Field(default=600, ge=30)
+
+    # 宿主机回退默认严格关闭，开启后也仅允许管理员（is_admin=True）使用
+    host_enabled: bool = False
+    host_allowed_roots: list[str] = Field(default_factory=list)
+
+    timeout_seconds: int = Field(default=30, ge=1, le=300)
+    max_output_chars: int = Field(default=8000, ge=500)
+    approval_timeout_seconds: int = Field(default=120, ge=5, le=600)
+
+
+class WebSettings(BaseModel):
+    """Web 服务对外暴露面与公网防刷限流配置。"""
+
+    docs_enabled: bool = True
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=5, le=3600)
+    auth_code_ip_limit: int = Field(default=6, ge=1, le=1000)
+    auth_submit_ip_limit: int = Field(default=20, ge=1, le=5000)
+
+
 class Settings(BaseModel):
     # 默认模型配置（向后兼容旧字段名）
     llm_api_key: str = ""
@@ -96,12 +165,15 @@ class Settings(BaseModel):
     # 多模型提供方映射：可按节点分别指定（如 Planner 用 deepseek，Actor 用 dashscope/qwen-flash）
     providers: dict[str, ProviderEndpoint] = Field(default_factory=dict)
 
-    # 外部组件 / 工具 / 循环预算 / 上下文与记忆 / 模型网关
+    # 外部组件 / 工具 / 循环预算 / 上下文与记忆 / 模型网关 / 用户认证 / 命令沙箱 / Web 安全
     infra: InfraSettings = Field(default_factory=InfraSettings)
     tools: ToolSettings = Field(default_factory=ToolSettings)
     loop: LoopSettings = Field(default_factory=LoopSettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
     gateway: GatewaySettings = Field(default_factory=GatewaySettings)
+    auth: AuthSettings = Field(default_factory=AuthSettings)
+    shell: ShellSettings = Field(default_factory=ShellSettings)
+    web: WebSettings = Field(default_factory=WebSettings)
 
     # 便捷属性，兼容旧代码直接访问 settings.max_cycles 等
     @property
@@ -192,8 +264,28 @@ class Settings(BaseModel):
             oss_access_key_secret=os.getenv("ALIOSS_ACCESS_KEY_SECRET") or os.getenv("ALIYUN_OSS_API_KEY", ""),
         )
 
+        def _env_bool(name: str, default: bool) -> bool:
+            raw = os.getenv(name)
+            if raw is None or not raw.strip():
+                return default
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+
         tools = ToolSettings(
+            searxng_base_url=os.getenv("SEARXNG_BASE_URL", "").strip().rstrip("/"),
             tavily_api_key=os.getenv("TAVILY_API_KEY", ""),
+            web_search_cache_ttl=int(os.getenv("WEB_SEARCH_CACHE_TTL", "900")),
+            web_fetch_timeout=float(os.getenv("WEB_FETCH_TIMEOUT", "15.0")),
+            web_fetch_max_bytes=int(os.getenv("WEB_FETCH_MAX_BYTES", str(2 * 1024 * 1024))),
+            jina_reader_enabled=_env_bool("JINA_READER_ENABLED", True),
+            builtin_eager_tools=os.getenv(
+                "BUILTIN_EAGER_TOOLS",
+                "web_search,fetch_webpage",
+            ).strip(),
+            amap_api_key=os.getenv("AMAP_API_KEY") or os.getenv("GAODE_API_KEY", ""),
+            amap_mcp_url=os.getenv("AMAP_MCP_URL", ""),
+            amap_eager_tools=os.getenv("AMAP_EAGER_TOOLS", "maps_weather").strip(),
+            mcp_timeout=float(os.getenv("MCP_TIMEOUT", "20.0")),
+            myagent_mcp_token=os.getenv("MYAGENT_MCP_TOKEN", "").strip(),
             mcp_dashscope_base_url=os.getenv("MCP_DASHSCOPE_BASE_URL", ""),
             mineru_api_key=os.getenv("MINERU_API_KEY", ""),
             github_token=os.getenv("GITHUB_TOKEN", ""),
@@ -224,6 +316,90 @@ class Settings(BaseModel):
             upstream_timeout=float(os.getenv("GATEWAY_UPSTREAM_TIMEOUT_SECONDS", str(llm_timeout))),
         )
 
+        raw_db_url = os.getenv("DATABASE_URL", "").strip()
+        pg_url = (
+            os.getenv("AUTH_DATABASE_URL", "").strip()
+            or os.getenv("POSTGRES_URL", "").strip()
+            or (raw_db_url if raw_db_url.startswith(("postgres://", "postgresql://", "postgresql+")) else "")
+        )
+        auth_enabled = os.getenv("AUTH_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+        qq_user = os.getenv("QQMAIL_USER", "").strip() or os.getenv("QQ_EMAIL", "").strip()
+        qq_password = (
+            os.getenv("QQMAIL_PASSWORD", "").strip()
+            or os.getenv("QQ_SMTP_PASSWORD", "").strip()
+            or os.getenv("qqmail_password", "").strip()
+        )
+        explicit_smtp_host = os.getenv("SMTP_HOST", "").strip()
+        explicit_smtp_user = os.getenv("SMTP_USER", "").strip()
+        explicit_smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
+
+        if explicit_smtp_password:
+            smtp_user = explicit_smtp_user or qq_user or os.getenv("GMAIL_USER", "").strip() or "yhy20050216@gmail.com"
+            smtp_password = explicit_smtp_password
+            smtp_host = explicit_smtp_host or ("smtp.qq.com" if smtp_user.lower().endswith("@qq.com") else "smtp.gmail.com")
+        elif qq_password:
+            smtp_user = qq_user or explicit_smtp_user
+            smtp_password = qq_password
+            smtp_host = explicit_smtp_host or "smtp.qq.com"
+        else:
+            smtp_user = explicit_smtp_user or os.getenv("GMAIL_USER", "").strip() or "yhy20050216@gmail.com"
+            smtp_password = os.getenv("GMAIL_PASSWORD", "").strip() or os.getenv("gmail_password", "").strip()
+            smtp_host = explicit_smtp_host or "smtp.gmail.com"
+
+        raw_admin_emails = os.getenv("ADMIN_EMAILS", "").strip()
+        admin_emails = sorted(
+            {item.strip().lower() for item in raw_admin_emails.split(",") if item.strip()}
+        )
+
+        auth = AuthSettings(
+            enabled=auth_enabled,
+            invite_code_required=_env_bool("AUTH_INVITE_CODE_REQUIRED", True),
+            admin_emails=admin_emails,
+            postgres_url=pg_url,
+            jwt_secret=os.getenv("JWT_SECRET_KEY", "").strip(),
+            jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "1440")),
+            code_expire_minutes=int(os.getenv("AUTH_CODE_EXPIRE_MINUTES", "10")),
+            code_cooldown_seconds=int(os.getenv("AUTH_CODE_COOLDOWN_SECONDS", "60")),
+            smtp_host=smtp_host,
+            smtp_port=int(os.getenv("SMTP_PORT", "465")),
+            smtp_user=smtp_user,
+            smtp_password=smtp_password,
+            smtp_from_name=os.getenv("SMTP_FROM_NAME", "MyAgent").strip() or "MyAgent",
+        )
+
+        raw_host_roots = os.getenv("SHELL_HOST_ALLOWED_ROOTS", "").strip()
+        host_allowed_roots = [
+            item.strip() for item in raw_host_roots.split(",") if item.strip()
+        ]
+        shell = ShellSettings(
+            enabled=_env_bool("SHELL_TOOL_ENABLED", True),
+            sandbox_enabled=_env_bool("SHELL_SANDBOX_ENABLED", True),
+            sandbox_image=os.getenv("SHELL_SANDBOX_IMAGE", "myagent-sandbox:latest").strip()
+            or "myagent-sandbox:latest",
+            sandbox_memory=os.getenv("SHELL_SANDBOX_MEMORY", "512m").strip() or "512m",
+            sandbox_cpus=float(os.getenv("SHELL_SANDBOX_CPUS", "1.0")),
+            sandbox_pids_limit=int(os.getenv("SHELL_SANDBOX_PIDS_LIMIT", "96")),
+            sandbox_tmpfs_size=os.getenv("SHELL_SANDBOX_TMPFS_SIZE", "128m").strip() or "128m",
+            sandbox_max_containers=int(os.getenv("SHELL_SANDBOX_MAX_CONTAINERS", "4")),
+            sandbox_max_per_user=int(os.getenv("SHELL_SANDBOX_MAX_PER_USER", "1")),
+            sandbox_idle_ttl_seconds=int(os.getenv("SHELL_SANDBOX_IDLE_TTL_SECONDS", "600")),
+            sandbox_network=os.getenv("SHELL_SANDBOX_NETWORK", "none").strip() or "none",
+            local_runner_enabled=_env_bool("SHELL_LOCAL_RUNNER_ENABLED", True),
+            runner_token_ttl_seconds=int(os.getenv("RUNNER_TOKEN_TTL_SECONDS", "600")),
+            host_enabled=_env_bool("SHELL_HOST_ENABLED", False),
+            host_allowed_roots=host_allowed_roots,
+            timeout_seconds=int(os.getenv("SHELL_TIMEOUT_SECONDS", "30")),
+            max_output_chars=int(os.getenv("SHELL_MAX_OUTPUT_CHARS", "8000")),
+            approval_timeout_seconds=int(os.getenv("SHELL_APPROVAL_TIMEOUT_SECONDS", "120")),
+        )
+
+        web = WebSettings(
+            docs_enabled=_env_bool("WEB_DOCS_ENABLED", True),
+            auth_rate_limit_window_seconds=int(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60")),
+            auth_code_ip_limit=int(os.getenv("AUTH_CODE_IP_LIMIT", "6")),
+            auth_submit_ip_limit=int(os.getenv("AUTH_SUBMIT_IP_LIMIT", "20")),
+        )
+
         return cls(
             llm_api_key=default_api_key,
             llm_base_url=default_base_url,
@@ -235,6 +411,9 @@ class Settings(BaseModel):
             loop=loop,
             context=context,
             gateway=gateway,
+            auth=auth,
+            shell=shell,
+            web=web,
         )
 
     def masked_summary(self) -> dict[str, dict[str, str]]:
@@ -254,10 +433,42 @@ class Settings(BaseModel):
                 else "not configured",
             },
             "tools": {
+                "searxng": self.tools.searxng_base_url or "not configured",
                 "tavily": "configured" if self.tools.tavily_api_key else "not configured",
+                "jina_reader": "enabled" if self.tools.jina_reader_enabled else "disabled",
+                "builtin_eager_tools": self.tools.builtin_eager_tools or "*",
+                "amap_mcp": "configured"
+                if (
+                    (self.tools.amap_api_key and self.tools.amap_api_key != "your_amap_api_key_here")
+                    or self.tools.amap_mcp_url
+                )
+                else "not configured",
+                "myagent_mcp_auth": "bearer token configured" if self.tools.myagent_mcp_token else "open (localhost)",
                 "mcp_websearch": self.tools.mcp_dashscope_base_url or "not configured",
                 "mineru": "configured" if self.tools.mineru_api_key else "not configured",
                 "github": "configured" if self.tools.github_token else "not configured",
                 "commerce_api": self.tools.commerce_api_base_url or "not configured",
+            },
+            "auth": {
+                "enabled": "true" if self.auth.enabled else "false",
+                "invite_code_required": "true" if self.auth.invite_code_required else "false",
+                "admin_count": str(len(self.auth.admin_emails)),
+                "postgres": "configured" if self.auth.postgres_url else "not configured",
+                "jwt_secret": "configured" if self.auth.jwt_secret else "ephemeral (set JWT_SECRET_KEY in prod)",
+                "smtp": f"configured ({self.auth.smtp_host} / {self.auth.smtp_user or 'missing SMTP_USER'})"
+                if self.auth.smtp_password
+                else "not configured",
+            },
+            "shell": {
+                "enabled": "true" if self.shell.enabled else "false",
+                "docker_sandbox": f"enabled ({self.shell.sandbox_image}, mem={self.shell.sandbox_memory}, max={self.shell.sandbox_max_containers})"
+                if self.shell.sandbox_enabled
+                else "disabled",
+                "local_runner": "enabled" if self.shell.local_runner_enabled else "disabled",
+                "host_fallback": "enabled (admin only)" if self.shell.host_enabled else "disabled",
+            },
+            "web": {
+                "docs_enabled": "true" if self.web.docs_enabled else "false",
+                "auth_rate_limit": f"code={self.web.auth_code_ip_limit}/submit={self.web.auth_submit_ip_limit} per {self.web.auth_rate_limit_window_seconds}s",
             },
         }

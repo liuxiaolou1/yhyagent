@@ -1,0 +1,49 @@
+{
+  "servers": [
+    {
+      "name": "chrome_devtools",
+      "enabled": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"],
+      "allowed_tools": [
+        "list_pages",
+        "select_page",
+        "new_page",
+        "navigate_page",
+        "take_snapshot",
+        "take_screenshot",
+        "click",
+        "fill",
+        "list_console_messages",
+        "list_network_requests",
+        "close_page"
+      ],
+      "blocked_tools": [],
+      "default_risk_level": "moderate",
+      "tool_risk_overrides": {
+        "list_pages": "safe",
+        "select_page": "safe",
+        "navigate_page": "safe",
+        "take_snapshot": "safe",
+        "take_screenshot": "safe",
+        "list_console_messages": "safe",
+        "list_network_requests": "safe",
+        "get_network_request": "safe",
+        "get_console_message": "safe",
+        "new_page": "moderate",
+        "close_page": "moderate",
+        "click": "moderate",
+        "fill": "moderate",
+        "press_key": "moderate",
+        "hover": "moderate",
+        "wait_for": "moderate",
+        "evaluate_script": "dangerous",
+        "upload_file": "dangerous",
+        "handle_dialog": "dangerous"
+      },
+      "max_output_chars": 8000,
+      "admin_only": true
+    }
+  ]
+}

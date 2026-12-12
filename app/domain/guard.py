@@ -19,6 +19,10 @@ class LoopGuard:
         self.max_repeat_calls = max(2, max_repeat_calls)
         self._fingerprints: list[str] = []
 
+    def reset(self) -> None:
+        """清空已记录的工具调用指纹（例如用户中途插话引导要求重做时避免误拦截）。"""
+        self._fingerprints.clear()
+
     def check_and_record(self, tool_call: ToolCall) -> GuardCheckResult:
         fp = tool_call.fingerprint()
         self._fingerprints.append(fp)

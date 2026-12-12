@@ -1,5 +1,17 @@
 """领域层（Domain Layer）：纯业务模型与规则，零外部框架/IO 依赖。"""
 
+from .auth import (
+    AuthTokenPair,
+    EmailVerificationCode,
+    InviteCode,
+    PublicUser,
+    UserAccount,
+    VerificationPurpose,
+    validate_email,
+    validate_invite_code,
+    validate_password,
+    validate_username,
+)
 from .context import AgentContext, ContextUsageReport, estimate_tokens
 from .customization import (
     CustomizationBudgetReport,
@@ -15,23 +27,38 @@ from .customization import (
 )
 from .guard import GuardCheckResult, LoopGuard
 from .memory import MemoryEntry, MemoryScope
-from .message import Message, ModelResponse, Role, ToolCall, ToolResult
-from .session import ContextSummary, Session, SessionSnapshot, SideChat
-from .tool import ReviewDecision, Tool, ToolRiskLevel, ToolSpec
+from .message import FileAttachment, Message, ModelResponse, Role, ToolCall, ToolResult
+from .session import ContextSummary, FileChangeRecord, Session, SessionSnapshot, SideChat
+from .tool import (
+    ApprovalAction,
+    CommandPermissionMode,
+    CommandResult,
+    ExecutionTarget,
+    ReviewDecision,
+    Tool,
+    ToolRiskLevel,
+    ToolSpec,
+)
 
 __all__ = [
     "Role",
+    "FileAttachment",
     "ToolCall",
     "ToolResult",
     "Message",
     "ModelResponse",
     "ToolRiskLevel",
+    "ExecutionTarget",
+    "CommandPermissionMode",
+    "ApprovalAction",
+    "CommandResult",
     "ToolSpec",
     "Tool",
     "ReviewDecision",
     "MemoryScope",
     "MemoryEntry",
     "ContextSummary",
+    "FileChangeRecord",
     "Session",
     "SessionSnapshot",
     "SideChat",
@@ -50,4 +77,14 @@ __all__ = [
     "CustomizationGovernor",
     "GuardCheckResult",
     "LoopGuard",
+    "VerificationPurpose",
+    "UserAccount",
+    "PublicUser",
+    "EmailVerificationCode",
+    "InviteCode",
+    "AuthTokenPair",
+    "validate_username",
+    "validate_email",
+    "validate_password",
+    "validate_invite_code",
 ]

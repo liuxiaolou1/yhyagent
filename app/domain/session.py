@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from .message import Message
+from .message import FileAttachment, Message
+from .tool import CommandPermissionMode, ExecutionTarget
+
+
+class FileChangeRecord(BaseModel):
+    """单次文件产物创建或更新的行级变更记录（含 difflib unified_diff）。"""
+
+    id: str = Field(default_factory=lambda: f"chg_{uuid4().hex[:10]}")
+    file_id: str
+    filename: str
+    action: Literal["created", "updated"] = "created"
+    added_lines: int = 0
+    removed_lines: int = 0
+    diff_text: str = ""
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class SessionSnapshot(BaseModel):
@@ -29,7 +43,7 @@ class ContextSummary(BaseModel):
 
 
 class Session(BaseModel):
-    """会话聚合根：承载对话历史、快照点、滚动摘要与跨轮次元数据。"""
+    """会话聚合根：承载对话历史、快照点、滚动摘要、会话产物与文件变更记录。"""
 
     id: str = Field(default_factory=lambda: f"sess_{uuid4().hex[:10]}")
     user_id: str = "default"
@@ -37,9 +51,59 @@ class Session(BaseModel):
     messages: list[Message] = Field(default_factory=list)
     snapshots: list[SessionSnapshot] = Field(default_factory=list)
     summaries: list[ContextSummary] = Field(default_factory=list)
+    artifacts: list[FileAttachment] = Field(default_factory=list)
+    file_changes: list[FileChangeRecord] = Field(default_factory=list)
+    execution_target: ExecutionTarget = ExecutionTarget.CLOUD
+    command_mode: CommandPermissionMode = CommandPermissionMode.REQUEST_REVIEW
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def allowed_command_prefixes(self) -> list[str]:
+        """返回本会话已授权放行的命令前缀列表（去重保序）。"""
+        raw = self.metadata.get("allowed_command_prefixes")
+        if not isinstance(raw, list):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            clean = str(item or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                result.append(clean)
+        return result
+
+    def add_allowed_command_prefix(self, prefix: str) -> list[str]:
+        """将一条命令前缀加入本会话白名单并持久化在 metadata 中。"""
+        clean = str(prefix or "").strip()
+        prefixes = self.allowed_command_prefixes()
+        if clean and clean not in prefixes:
+            prefixes.append(clean)
+            self.metadata["allowed_command_prefixes"] = prefixes
+            self.updated_at = datetime.now(timezone.utc)
+        return prefixes
+
+    def record_command_audit(self, entry: dict[str, Any], *, max_entries: int = 200) -> None:
+        """在会话 metadata 中记录命令审计轨迹（保留最近 max_entries 条）。"""
+        raw = self.metadata.get("command_audit")
+        items = list(raw) if isinstance(raw, list) else []
+        items.append(dict(entry))
+        if len(items) > max_entries:
+            items = items[-max_entries:]
+        self.metadata["command_audit"] = items
+        self.updated_at = datetime.now(timezone.utc)
+
+    def add_artifact(self, attachment: FileAttachment) -> None:
+        """登记会话产物（按 file_id 去重，保留完整版本轨迹）。"""
+        if not any(a.id == attachment.id for a in self.artifacts):
+            self.artifacts.append(attachment)
+            self.updated_at = datetime.now(timezone.utc)
+
+    def add_file_change(self, change: FileChangeRecord) -> None:
+        """追加文件变更 Diff 记录。"""
+        if not any(c.id == change.id for c in self.file_changes):
+            self.file_changes.append(change)
+            self.updated_at = datetime.now(timezone.utc)
 
     @property
     def latest_summary(self) -> ContextSummary | None:

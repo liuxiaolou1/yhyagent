@@ -6,14 +6,22 @@
 
 from __future__ import annotations
 
+import difflib
+import fnmatch
 import json
 from typing import Any
 
-import httpx
-
-from app.application.ports import CustomizationStore, MemoryStore
+from app.adapters.storage.file_storage import sanitize_filename
+from app.application.ports import CommandExecutor, CustomizationStore, FileStorage, MemoryStore
+from app.application.request_context import (
+    find_latest_session_artifact,
+    record_generated_attachment,
+    resolve_active_user_id,
+)
 from app.config import Settings
-from app.domain import MemoryScope, Tool, ToolRiskLevel, ToolSpec
+from app.domain import FileChangeRecord, MemoryScope, Tool, ToolRiskLevel, ToolSpec
+
+from .web_search import FetchWebpageTool, TavilySearchTool, WebSearchTool
 
 
 class QueryOrderTool(Tool):
@@ -113,9 +121,10 @@ class RememberTool(Tool):
             raise ValueError("content 不能为空")
         raw_scope = str(arguments.get("scope", "daily")).strip().lower()
         scope = MemoryScope.PROFILE if raw_scope == "profile" else MemoryScope.DAILY
+        active_user = resolve_active_user_id(self._user_id)
         entry = await self._memory_store.remember(
             content,
-            user_id=self._user_id,
+            user_id=active_user,
             scope=scope,
         )
         return json.dumps(
@@ -164,7 +173,8 @@ class SearchMemoryTool(Tool):
         query = str(arguments.get("query", "")).strip()
         raw_limit = arguments.get("limit", 8)
         limit = max(1, min(int(raw_limit), 20))
-        entries = await self._memory_store.search(query, user_id=self._user_id, limit=limit)
+        active_user = resolve_active_user_id(self._user_id)
+        entries = await self._memory_store.search(query, user_id=active_user, limit=limit)
         if not entries:
             return json.dumps({"matches": [], "message": "未检索到相关记忆"}, ensure_ascii=False)
         return json.dumps(
@@ -176,58 +186,6 @@ class SearchMemoryTool(Tool):
             },
             ensure_ascii=False,
         )
-
-
-class TavilySearchTool(Tool):
-    """联网搜索工具：直接对接 .env 中的 TAVILY_API_KEY。"""
-
-    def __init__(self, api_key: str, timeout: float = 20.0) -> None:
-        self._api_key = api_key
-        self._timeout = timeout
-
-    @property
-    def spec(self) -> ToolSpec:
-        return ToolSpec(
-            name="web_search",
-            description="通过 Tavily 联网检索最新资料与技术文档。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "搜索关键词"},
-                    "max_results": {"type": "integer", "description": "返回条数（1-5）", "default": 3},
-                },
-                "required": ["query"],
-            },
-            risk_level=ToolRiskLevel.MODERATE,
-        )
-
-    async def execute(self, arguments: dict[str, Any]) -> str:
-        query = str(arguments.get("query", "")).strip()
-        max_results = int(arguments.get("max_results", 3))
-        if not self._api_key:
-            raise RuntimeError("TAVILY_API_KEY 未配置")
-
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(
-                "https://api.tavily.com/search",
-                json={
-                    "api_key": self._api_key,
-                    "query": query,
-                    "max_results": max(1, min(max_results, 5)),
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
-        items = [
-            {
-                "title": r.get("title", ""),
-                "url": r.get("url", ""),
-                "content": (r.get("content") or "")[:300],
-            }
-            for r in data.get("results", [])
-        ]
-        return json.dumps(items, ensure_ascii=False)
 
 
 class LoadSkillTool(Tool):
@@ -259,7 +217,8 @@ class LoadSkillTool(Tool):
         name = str(arguments.get("name", "")).strip()
         if not name:
             raise ValueError("技能名称 name 不能为空")
-        found = await self._customization_store.read_skill_content(name, user_id=self._user_id)
+        active_user = resolve_active_user_id(self._user_id)
+        found = await self._customization_store.read_skill_content(name, user_id=active_user)
         if found is None:
             return json.dumps({"found": False, "name": name, "error": f"未找到技能 `{name}`"}, ensure_ascii=False)
         source_path, content = found
@@ -274,20 +233,286 @@ class LoadSkillTool(Tool):
         )
 
 
+class ReadUploadedFileTool(Tool):
+    """只读读取当前用户上传或生成的文件文本内容（支持分页读取大文件与回看已折叠的历史附件）。"""
+
+    def __init__(self, file_storage: FileStorage, *, user_id: str = "default") -> None:
+        self._file_storage = file_storage
+        self._user_id = user_id
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="read_uploaded_file",
+            description=(
+                "按 file_id 只读分页读取当前用户上传或已生成的文本/表格/文档内容。"
+                "适用于查看大文件剩余片段，或回看历史轮次已折叠的文件附件。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "file_id": {
+                        "type": "string",
+                        "description": "附件的 file_id（例如 file_a1b2c3d4e5f6）",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "起始字符偏移量（默认 0）",
+                        "default": 0,
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "本次最多读取的字符数（1-20000，默认 4000）",
+                        "default": 4000,
+                    },
+                },
+                "required": ["file_id"],
+            },
+            risk_level=ToolRiskLevel.SAFE,
+        )
+
+    async def execute(self, arguments: dict[str, Any]) -> str:
+        file_id = str(arguments.get("file_id", "")).strip()
+        if not file_id:
+            raise ValueError("file_id 不能为空")
+        offset = max(0, int(arguments.get("offset", 0) or 0))
+        limit = max(1, min(int(arguments.get("limit", 4000) or 4000), 20000))
+        active_user = resolve_active_user_id(self._user_id)
+        found = await self._file_storage.read_text(
+            file_id,
+            user_id=active_user,
+            offset=offset,
+            limit=limit,
+        )
+        if found is None:
+            return json.dumps(
+                {"found": False, "file_id": file_id, "error": "文件不存在或无权访问"},
+                ensure_ascii=False,
+            )
+        meta, chunk, total_chars, has_more = found
+        return json.dumps(
+            {
+                "found": True,
+                "file_id": meta.id,
+                "filename": meta.filename,
+                "kind": meta.kind,
+                "mime_type": meta.mime_type,
+                "total_chars": total_chars,
+                "row_count": meta.row_count,
+                "col_count": meta.col_count,
+                "offset": offset,
+                "returned_chars": len(chunk),
+                "has_more": has_more,
+                "next_offset": offset + len(chunk) if has_more else total_chars,
+                "content": chunk,
+            },
+            ensure_ascii=False,
+        )
+
+
+class SaveArtifactFileTool(Tool):
+    """保存 Agent 生成的文档/代码/表格产物，自动计算同名文件 difflib 行级变更并挂到助手附件与会话产物列表。"""
+
+    _tool_name: str = "save_artifact_file"
+
+    def __init__(self, file_storage: FileStorage, *, user_id: str = "default") -> None:
+        self._file_storage = file_storage
+        self._user_id = user_id
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self._tool_name,
+            description=(
+                "将生成的报告（.md）、数据表（.csv）或代码文件保存到当前用户文件库，"
+                "自动挂载到本轮回复产物卡片与会话产物列表；若本会话已有同名文件，自动生成行级 Diff 变更记录。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "生成的文件名（含扩展名），例如 analysis_report.md、summary.csv 或 app.py",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "文件完整 UTF-8 文本内容",
+                    },
+                    "mime_type": {
+                        "type": "string",
+                        "description": "可选 MIME 类型（默认 text/plain，也可自动按扩展名识别）",
+                        "default": "text/plain",
+                    },
+                },
+                "required": ["filename", "content"],
+            },
+            risk_level=ToolRiskLevel.MODERATE,
+        )
+
+    async def execute(self, arguments: dict[str, Any]) -> str:
+        raw_filename = str(arguments.get("filename", "")).strip()
+        content = str(arguments.get("content", ""))
+        mime_type = str(arguments.get("mime_type", "text/plain") or "text/plain").strip()
+        if not raw_filename:
+            raise ValueError("filename 不能为空")
+
+        clean_name = sanitize_filename(raw_filename)
+        active_user = resolve_active_user_id(self._user_id)
+        prev_att = find_latest_session_artifact(clean_name)
+
+        new_lines = content.splitlines()
+        if prev_att is not None:
+            action = "updated"
+            next_version = max(1, int(getattr(prev_att, "version", 1))) + 1
+            old_text = ""
+            prev_loaded = await self._file_storage.read_text(
+                prev_att.id,
+                user_id=active_user,
+                offset=0,
+                limit=200000,
+            )
+            if prev_loaded is not None:
+                old_text = prev_loaded[1]
+            old_lines = old_text.splitlines()
+            diff_lines = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=f"a/{clean_name}",
+                    tofile=f"b/{clean_name}",
+                    lineterm="",
+                )
+            )
+            added_lines = sum(1 for line in diff_lines if line.startswith("+") and not line.startswith("+++"))
+            removed_lines = sum(1 for line in diff_lines if line.startswith("-") and not line.startswith("---"))
+            diff_text = "\n".join(diff_lines)
+        else:
+            action = "created"
+            next_version = 1
+            diff_lines = list(
+                difflib.unified_diff(
+                    [],
+                    new_lines,
+                    fromfile="/dev/null",
+                    tofile=f"b/{clean_name}",
+                    lineterm="",
+                )
+            )
+            added_lines = len(new_lines)
+            removed_lines = 0
+            diff_text = "\n".join(diff_lines)
+
+        attachment = await self._file_storage.save_bytes(
+            user_id=active_user,
+            filename=clean_name,
+            content=content.encode("utf-8"),
+            mime_type=mime_type,
+            kind_override="generated",
+            version=next_version,
+        )
+        change = FileChangeRecord(
+            file_id=attachment.id,
+            filename=attachment.filename,
+            action=action,  # type: ignore[arg-type]
+            added_lines=added_lines,
+            removed_lines=removed_lines,
+            diff_text=diff_text,
+        )
+        record_generated_attachment(attachment, change=change)
+        return json.dumps(
+            {
+                "saved": True,
+                "file_id": attachment.id,
+                "filename": attachment.filename,
+                "mime_type": attachment.mime_type,
+                "size": attachment.size,
+                "kind": attachment.kind,
+                "version": attachment.version,
+                "action": action,
+                "added_lines": added_lines,
+                "removed_lines": removed_lines,
+                "char_count": attachment.char_count,
+                "download_url": f"/api/files/{attachment.id}",
+            },
+            ensure_ascii=False,
+        )
+
+
+class SaveDownloadFileTool(SaveArtifactFileTool):
+    """向后兼容别名：保持 `save_download_file` 工具名可用，复用完整的产物与 Diff 追踪逻辑。"""
+
+    _tool_name: str = "save_download_file"
+
+
+def _parse_eager_patterns(raw: str) -> list[str]:
+    return [item.strip().lower() for item in (raw or "").split(",") if item.strip()]
+
+
+def _apply_builtin_eager_policy(tools: list[Tool], raw_eager: str) -> list[Tool]:
+    """按 BUILTIN_EAGER_TOOLS 给内置工具标记 lazy（常用常驻、不常用按需懒加载省 Token）。"""
+    patterns = _parse_eager_patterns(raw_eager)
+    all_eager = not patterns or "*" in patterns or "all" in patterns
+    for tool in tools:
+        name = tool.spec.name.lower()
+        # load_skill 本身就是按需技能读取元工具（无技能时已自动隐藏），不二次嵌套懒加载
+        if all_eager or name == "load_skill" or any(fnmatch.fnmatchcase(name, pat) for pat in patterns):
+            setattr(tool, "lazy", False)
+        else:
+            setattr(tool, "lazy", True)
+    return tools
+
+
 def build_default_tools(
     settings: Settings,
     *,
     memory_store: MemoryStore | None = None,
     customization_store: CustomizationStore | None = None,
+    file_storage: FileStorage | None = None,
+    command_executor: CommandExecutor | None = None,
     user_id: str = "default",
 ) -> list[Tool]:
     """按配置组装默认工具集合。"""
+    from .command_router import RunCommandTool
+
     tools: list[Tool] = [QueryOrderTool(), DeleteOrderTool()]
     if memory_store is not None:
         tools.append(RememberTool(memory_store, user_id=user_id))
         tools.append(SearchMemoryTool(memory_store, user_id=user_id))
     if customization_store is not None:
         tools.append(LoadSkillTool(customization_store, user_id=user_id))
-    if settings.tools.tavily_api_key:
-        tools.append(TavilySearchTool(settings.tools.tavily_api_key))
-    return tools
+    if file_storage is not None:
+        tools.append(ReadUploadedFileTool(file_storage, user_id=user_id))
+        tools.append(SaveArtifactFileTool(file_storage, user_id=user_id))
+    if command_executor is not None and settings.shell.enabled:
+        host_only = (
+            settings.shell.host_enabled
+            and not settings.shell.sandbox_enabled
+            and not settings.shell.local_runner_enabled
+        )
+        tools.append(
+            RunCommandTool(
+                command_executor,
+                file_storage=file_storage,
+                user_id=user_id,
+                default_timeout=settings.shell.timeout_seconds,
+                max_output_chars=settings.shell.max_output_chars,
+                admin_only=host_only,
+            )
+        )
+    tools.append(
+        WebSearchTool(
+            searxng_base_url=settings.tools.searxng_base_url,
+            tavily_api_key=settings.tools.tavily_api_key,
+            timeout=settings.tools.web_fetch_timeout,
+            cache_ttl=settings.tools.web_search_cache_ttl,
+            enable_ddgs_fallback=True,
+        )
+    )
+    tools.append(
+        FetchWebpageTool(
+            timeout=settings.tools.web_fetch_timeout,
+            max_bytes=settings.tools.web_fetch_max_bytes,
+            jina_reader_enabled=settings.tools.jina_reader_enabled,
+        )
+    )
+    return _apply_builtin_eager_policy(tools, settings.tools.builtin_eager_tools)

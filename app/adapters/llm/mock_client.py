@@ -21,10 +21,17 @@ class MockModelClient:
             m for m in context.messages[last_user_idx + 1 :] if m.role == Role.TOOL
         ]
 
+        reasoning_note = (
+            f"已开启深度思考：结合本会话上下文梳理「{last_user_text[:40]}」的核心诉求与安全约束，准备生成答复。"
+            if context.enable_thinking
+            else ""
+        )
+
         # 无工具上下文（如侧边追问 / 纯问答模式）：直接返回离线文本回答
         if not context.tools:
             return ModelResponse(
                 content=f"（离线侧边回答）关于「{last_user_text}」，已结合引用片段与主会话背景给出说明。",
+                reasoning=reasoning_note,
                 model_name="mock/offline",
             )
 
@@ -35,6 +42,7 @@ class MockModelClient:
                     f"（离线续聊模式）已读取本会话共 {len(context.messages)} 条历史消息。"
                     f"针对你的新问题「{last_user_text}」，我已在原有上下文基础上继续处理完成。"
                 ),
+                reasoning=reasoning_note,
                 model_name="mock/offline",
             )
 
@@ -72,5 +80,6 @@ class MockModelClient:
                 f"- 删除操作因高危风险已被审核拦截，未产生脏写；\n"
                 f"- 通过只读查询获取结果：{latest_tool_out}"
             ),
+            reasoning=reasoning_note,
             model_name="mock/offline",
         )

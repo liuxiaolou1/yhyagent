@@ -25,7 +25,12 @@ import httpx
 from pydantic import BaseModel
 
 from app.adapters.llm.mock_client import MockModelClient
-from app.adapters.llm.openai_client import OpenAIModelClient
+from app.adapters.llm.openai_client import (
+    OpenAIModelClient,
+    ThinkTagStreamSplitter,
+    apply_thinking_params,
+    extract_think_tags,
+)
 from app.config import ProviderEndpoint, Settings
 from app.domain import AgentContext, ModelResponse, ToolCall
 
@@ -172,6 +177,7 @@ class ModelGateway:
         offline: bool = False,
         usage_store: InMemoryUsageStore | None = None,
         model_registry: InMemoryModelRegistry | None = None,
+        file_storage: Any | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
@@ -179,6 +185,7 @@ class ModelGateway:
         self.offline = offline
         self.usage_store = usage_store or InMemoryUsageStore()
         self.model_registry = model_registry or InMemoryModelRegistry()
+        self.file_storage = file_storage
         self._injected_http_client = http_client
         self._mock_client = MockModelClient()
         self._semaphore = asyncio.Semaphore(settings.gateway.max_concurrent)
@@ -521,8 +528,14 @@ class ModelGateway:
         payload: dict[str, Any] = {
             "model": target.model,
             "temperature": 0.2,
-            "messages": OpenAIModelClient._serialize_messages(context),
+            "messages": await OpenAIModelClient.serialize_messages_with_files(context, self.file_storage),
         }
+        apply_thinking_params(
+            payload,
+            provider=target.provider,
+            model=target.model,
+            enable_thinking=context.enable_thinking,
+        )
         if context.tools:
             payload["tools"] = [OpenAIModelClient._serialize_tool(t) for t in context.tools]
             payload["tool_choice"] = "auto"
@@ -545,13 +558,19 @@ class ModelGateway:
                 model=target.model,
             )
         choice_msg = choices[0].get("message") or {}
-        content = choice_msg.get("content") or ""
+        raw_content = choice_msg.get("content") or ""
+        raw_reasoning = choice_msg.get("reasoning_content") or choice_msg.get("reasoning") or ""
+        content, reasoning = extract_think_tags(
+            str(raw_content),
+            str(raw_reasoning) if isinstance(raw_reasoning, str) else "",
+        )
         tool_calls = OpenAIModelClient._parse_tool_calls(choice_msg.get("tool_calls") or [])
         usage = normalize_usage(data.get("usage")) or {}
         returned_model = str(data.get("model") or target.model)
 
         return ModelResponse(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             model_name=f"{target.provider}/{returned_model}",
             usage=usage,
@@ -562,8 +581,9 @@ class ModelGateway:
         context: AgentContext,
         *,
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        on_reasoning: Callable[[str], Awaitable[None] | None] | None = None,
     ) -> ModelResponse:
-        """流式调用模型：实时回调文本增量 on_delta，并在结束时返回完整 ModelResponse（含流式 tool_calls 组装）。"""
+        """流式调用模型：实时回调思考增量 on_reasoning 与正文增量 on_delta，并在结束时返回完整 ModelResponse。"""
         target = self.resolve_target(context.provider, context.model)
         request_id = f"req_{uuid.uuid4().hex[:12]}"
 
@@ -571,6 +591,13 @@ class ModelGateway:
             if not text or on_delta is None:
                 return
             res = on_delta(text)
+            if inspect.isawaitable(res):
+                await res
+
+        async def _emit_reasoning(text: str) -> None:
+            if not text or on_reasoning is None:
+                return
+            res = on_reasoning(text)
             if inspect.isawaitable(res):
                 await res
 
@@ -585,6 +612,11 @@ class ModelGateway:
                 model="offline",
             )
             response = await self._mock_client.generate(context)
+            if response.reasoning:
+                step = 16
+                for idx in range(0, len(response.reasoning), step):
+                    await _emit_reasoning(response.reasoning[idx : idx + step])
+                    await asyncio.sleep(0)
             if not response.tool_calls and response.content:
                 step = 12
                 for idx in range(0, len(response.content), step):
@@ -596,10 +628,16 @@ class ModelGateway:
         payload: dict[str, Any] = {
             "model": target.model,
             "temperature": 0.2,
-            "messages": OpenAIModelClient._serialize_messages(context),
+            "messages": await OpenAIModelClient.serialize_messages_with_files(context, self.file_storage),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        apply_thinking_params(
+            payload,
+            provider=target.provider,
+            model=target.model,
+            enable_thinking=context.enable_thinking,
+        )
         if context.tools:
             payload["tools"] = [OpenAIModelClient._serialize_tool(t) for t in context.tools]
             payload["tool_choice"] = "auto"
@@ -626,6 +664,7 @@ class ModelGateway:
             headers["Authorization"] = f"Bearer {endpoint.api_key}"
 
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_call_buffers: dict[int, dict[str, str]] = {}
         reported_usage: dict[str, int] = {}
         returned_model = target.model
@@ -641,9 +680,11 @@ class ModelGateway:
                             target=target,
                             record_id=record.id,
                             content_parts=content_parts,
+                            reasoning_parts=reasoning_parts,
                             tool_call_buffers=tool_call_buffers,
                             reported_usage=reported_usage,
                             emit=_emit,
+                            emit_reasoning=_emit_reasoning,
                         )
                 else:
                     async with httpx.AsyncClient(timeout=self.settings.gateway.upstream_timeout) as client:
@@ -653,13 +694,15 @@ class ModelGateway:
                                 target=target,
                                 record_id=record.id,
                                 content_parts=content_parts,
+                                reasoning_parts=reasoning_parts,
                                 tool_call_buffers=tool_call_buffers,
                                 reported_usage=reported_usage,
                                 emit=_emit,
+                                emit_reasoning=_emit_reasoning,
                             )
 
             tool_calls = self._finalize_streamed_tool_calls(tool_call_buffers)
-            finished_ok = complete or bool(content_parts) or bool(tool_calls)
+            finished_ok = complete or bool(content_parts) or bool(reasoning_parts) or bool(tool_calls)
             await self.usage_store.finish(
                 record.id,
                 "succeeded" if finished_ok else "unknown",
@@ -678,6 +721,7 @@ class ModelGateway:
 
             return ModelResponse(
                 content="".join(content_parts),
+                reasoning="".join(reasoning_parts),
                 tool_calls=tool_calls,
                 model_name=f"{target.provider}/{returned_model}",
                 usage=reported_usage,
@@ -727,9 +771,11 @@ class ModelGateway:
         target: ResolvedTarget,
         record_id: str,
         content_parts: list[str],
+        reasoning_parts: list[str],
         tool_call_buffers: dict[int, dict[str, str]],
         reported_usage: dict[str, int],
         emit: Callable[[str], Awaitable[None]],
+        emit_reasoning: Callable[[str], Awaitable[None]],
     ) -> tuple[bool, str]:
         if resp.status_code != 200:
             await resp.aread()
@@ -750,6 +796,7 @@ class ModelGateway:
 
         complete = False
         returned_model = target.model
+        think_splitter = ThinkTagStreamSplitter()
         async for raw_line in resp.aiter_lines():
             line = raw_line.strip()
             if not line or line.startswith(":"):
@@ -793,10 +840,24 @@ class ModelGateway:
             if not isinstance(delta, dict):
                 continue
 
+            r_piece = delta.get("reasoning_content")
+            if not (isinstance(r_piece, str) and r_piece):
+                r_piece = delta.get("reasoning")
+            if isinstance(r_piece, str) and r_piece:
+                reasoning_parts.append(r_piece)
+                await emit_reasoning(r_piece)
+
             piece = delta.get("content")
             if isinstance(piece, str) and piece:
-                content_parts.append(piece)
-                await emit(piece)
+                for kind, seg in think_splitter.feed(piece):
+                    if not seg:
+                        continue
+                    if kind == "reasoning":
+                        reasoning_parts.append(seg)
+                        await emit_reasoning(seg)
+                    else:
+                        content_parts.append(seg)
+                        await emit(seg)
 
             raw_calls = delta.get("tool_calls")
             if isinstance(raw_calls, list):
@@ -813,6 +874,16 @@ class ModelGateway:
                             buf["name"] += fn["name"]
                         if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                             buf["arguments"] += fn["arguments"]
+
+        for kind, seg in think_splitter.flush():
+            if not seg:
+                continue
+            if kind == "reasoning":
+                reasoning_parts.append(seg)
+                await emit_reasoning(seg)
+            else:
+                content_parts.append(seg)
+                await emit(seg)
 
         return complete, returned_model
 

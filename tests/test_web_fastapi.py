@@ -46,9 +46,22 @@ class TestFastAPIWebBackend(unittest.TestCase):
             self.assertEqual(css.status_code, 200)
             self.assertIn("text/css", css.headers["content-type"])
 
+            css_mod = client.get("/css/base.css")
+            self.assertEqual(css_mod.status_code, 200)
+            self.assertIn("text/css", css_mod.headers["content-type"])
+
             js = client.get("/chat.js")
             self.assertEqual(js.status_code, 200)
             self.assertIn("javascript", js.headers["content-type"])
+
+            js_mod = client.get("/js/utils.js")
+            self.assertEqual(js_mod.status_code, 200)
+            self.assertIn("javascript", js_mod.headers["content-type"])
+
+            traversal = client.get("/js/..%2Fserver.py")
+            self.assertEqual(traversal.status_code, 404)
+            bad_ext = client.get("/css/not_found.txt")
+            self.assertEqual(bad_ext.status_code, 404)
 
             status = client.get("/api/status")
             self.assertEqual(status.status_code, 200)
@@ -258,6 +271,147 @@ class TestFastAPIWebBackend(unittest.TestCase):
             bad = client.post("/api/side-chat/stream", json={"question": "   "})
             self.assertEqual(bad.status_code, 400)
             self.assertIn("error", bad.json())
+
+    def test_sse_reasoning_event_and_persistence_main_and_side_chat(self) -> None:
+        """验证开启 enable_thinking 时主对话与侧边追问均输出 event: reasoning 并落盘 reasoning 字段。"""
+        import json
+
+        def _parse_sse(raw: str) -> list[tuple[str, dict]]:
+            events: list[tuple[str, dict]] = []
+            for frame in raw.split("\n\n"):
+                if not frame.strip():
+                    continue
+                ev_name = ""
+                data_str = ""
+                for line in frame.splitlines():
+                    if line.startswith("event:"):
+                        ev_name = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_str += line[5:].strip()
+                events.append((ev_name, json.loads(data_str)))
+            return events
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            client = self._make_client(tmpdir)
+
+            # 1. 主对话开启 enable_thinking -> 输出 reasoning + delta + done，且 GET 详情包含持久化 reasoning
+            with client.stream(
+                "POST",
+                "/api/sessions/think_main/messages/stream",
+                json={"content": "帮我总结今天的工作要点", "enable_thinking": True},
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                events = _parse_sse("".join(resp.iter_text()))
+
+            reasoning_text = "".join(d["content"] for n, d in events if n == "reasoning")
+            delta_text = "".join(d["content"] for n, d in events if n == "delta")
+            self.assertTrue(reasoning_text.strip())
+            self.assertTrue(delta_text.strip())
+            self.assertEqual(events[-1][0], "done")
+
+            detail = client.get("/api/sessions/think_main").json()
+            self.assertEqual(detail["messages"][-1]["reasoning"], reasoning_text)
+            self.assertEqual(detail["messages"][-1]["content"], delta_text)
+
+            # 2. 关闭 enable_thinking -> 不产生 event: reasoning，reasoning 为空字符串
+            with client.stream(
+                "POST",
+                "/api/sessions/think_off/messages/stream",
+                json={"content": "直接回答即可", "enable_thinking": False},
+            ) as resp_off:
+                self.assertEqual(resp_off.status_code, 200)
+                events_off = _parse_sse("".join(resp_off.iter_text()))
+            self.assertFalse(any(n == "reasoning" for n, _ in events_off))
+            detail_off = client.get("/api/sessions/think_off").json()
+            self.assertEqual(detail_off["messages"][-1]["reasoning"], "")
+
+            # 3. 侧边追问开启 enable_thinking -> 输出 event: reasoning 并落盘到侧边分支
+            before_main_count = len(detail["messages"])
+            with client.stream(
+                "POST",
+                "/api/side-chat/stream",
+                json={
+                    "question": "进一步解释第一点",
+                    "session_id": "think_main",
+                    "enable_thinking": True,
+                },
+            ) as side_resp:
+                self.assertEqual(side_resp.status_code, 200)
+                side_events = _parse_sse("".join(side_resp.iter_text()))
+
+            side_reasoning = "".join(d["content"] for n, d in side_events if n == "reasoning")
+            self.assertTrue(side_reasoning.strip())
+            self.assertEqual(side_events[-1][0], "done")
+            side_id = side_events[-1][1]["side_id"]
+            side_detail = client.get(f"/api/side-chats/{side_id}").json()
+            self.assertEqual(side_detail["messages"][-1]["reasoning"], side_reasoning)
+
+            # 主会话未被侧边追问污染
+            after_main = client.get("/api/sessions/think_main").json()
+            self.assertEqual(len(after_main["messages"]), before_main_count)
+
+    def test_stream_cancellation_saves_partial_and_rolls_back_empty_turn(self) -> None:
+        """验证流式取消：已输出部分内容时落盘部分回复与思考链；尚未输出时自动回滚孤立用户消息。"""
+        import asyncio
+        from app.adapters.review import PolicyToolReviewer
+        from app.adapters.storage import InMemorySessionStore
+        from app.application import AgentService
+        from app.domain import ModelResponse
+
+        class _SlowStreamingClient:
+            async def generate(self, context):
+                return ModelResponse(content="sync")
+
+            async def generate_stream(self, context, *, on_delta=None, on_reasoning=None):
+                last_msg = context.messages[-1].content
+                if "partial" in last_msg:
+                    if on_reasoning:
+                        await on_reasoning("先分析一半")
+                    if on_delta:
+                        await on_delta("已经生成了前半段")
+                    await asyncio.sleep(10)
+                else:
+                    await asyncio.sleep(10)
+                return ModelResponse(content="never reached")
+
+        async def _run() -> None:
+            store = InMemorySessionStore()
+            service = AgentService(
+                model_client=_SlowStreamingClient(),
+                session_store=store,
+                tool_reviewer=PolicyToolReviewer(),
+                user_id="u1",
+            )
+
+            # 1. 已收到部分思考链和正文后中断 -> 落盘保留部分内容并标注（已停止生成）
+            gen1 = service.run_turn_stream("请测试 partial 输出", session_id="cancel_s1", user_id="u1")
+            seen_events: list[str] = []
+            async for item in gen1:
+                seen_events.append(item["event"])
+                if item["event"] == "delta":
+                    break
+            await gen1.aclose()
+
+            self.assertIn("reasoning", seen_events)
+            self.assertIn("delta", seen_events)
+            saved1 = await service.get_session("cancel_s1", user_id="u1")
+            assert saved1 is not None
+            self.assertEqual(len(saved1.messages), 2)
+            self.assertEqual(saved1.messages[-1].reasoning, "先分析一半")
+            self.assertIn("已经生成了前半段", saved1.messages[-1].content)
+            self.assertIn("已停止生成", saved1.messages[-1].content)
+
+            # 2. 尚未收到任何输出就取消 -> 自动回滚孤立用户消息，不留脏历史
+            gen2 = service.run_turn_stream("马上取消", session_id="cancel_s1", user_id="u1")
+            ev = await gen2.__anext__()
+            self.assertEqual(ev["event"], "session")
+            await gen2.aclose()
+
+            saved2 = await service.get_session("cancel_s1", user_id="u1")
+            assert saved2 is not None
+            self.assertEqual(len(saved2.messages), 2)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

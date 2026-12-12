@@ -11,7 +11,20 @@ from __future__ import annotations
 
 import asyncio
 
-from app.domain import ReviewDecision, Session, ToolCall, ToolRiskLevel, ToolSpec
+from app.adapters.tools.shell_safety import (
+    check_catastrophic_command,
+    is_safe_readonly_command,
+    matches_allowed_prefixes,
+)
+from app.domain import (
+    CommandPermissionMode,
+    ExecutionTarget,
+    ReviewDecision,
+    Session,
+    ToolCall,
+    ToolRiskLevel,
+    ToolSpec,
+)
 
 
 class PolicyToolReviewer:
@@ -32,7 +45,6 @@ class PolicyToolReviewer:
         tool_spec: ToolSpec,
         tool_call: ToolCall,
     ) -> ReviewDecision:
-        _ = session
         if tool_call.name in self.blocked_tools:
             return ReviewDecision(
                 approved=False,
@@ -42,6 +54,22 @@ class PolicyToolReviewer:
 
         if tool_spec.risk_level in (ToolRiskLevel.SAFE, ToolRiskLevel.MODERATE):
             return ReviewDecision(approved=True, reason="低/中风险工具自动放行", reviewer="policy")
+
+        if tool_call.name == "run_command":
+            command = str(tool_call.arguments.get("command") or "").strip()
+            hard_block = check_catastrophic_command(
+                command,
+                is_sandbox=(session.execution_target == ExecutionTarget.CLOUD),
+            )
+            if hard_block is not None:
+                return ReviewDecision(approved=False, reason=hard_block, reviewer="safety_hard_block")
+            if session.command_mode == CommandPermissionMode.TURBO:
+                return ReviewDecision(approved=True, reason="本会话处于 Turbo 模式，自动放行", reviewer="turbo")
+            if session.command_mode == CommandPermissionMode.AUTO and is_safe_readonly_command(command):
+                return ReviewDecision(approved=True, reason="Auto 模式自动放行安全只读命令", reviewer="readonly_auto")
+            matched = matches_allowed_prefixes(command, session.allowed_command_prefixes())
+            if matched:
+                return ReviewDecision(approved=True, reason=f"命中本会话信任前缀 `{matched}`", reviewer="session_prefix")
 
         # 高危工具：非交互模式直接拒绝；交互模式请人工审批
         if not self.interactive:
