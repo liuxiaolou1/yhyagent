@@ -1,6 +1,9 @@
-/* MyAgent 模块化样式入口（Dark Frosted Glassmorphism · 按原始级联顺序加载） */
-@import url("/css/base.css?v=glass-2026");
-@import url("/css/modals.css?v=glass-2026");
-@import url("/css/workspace.css?v=glass-2026");
-@import url("/css/artifacts.css?v=glass-2026");
-@import url("/css/execution.css?v=glass-2026");
+/* 仅使用本地资源。通用控件在前，各工作视图独立维护。 */
+@import url("/css/base.css");
+@import url("/css/layout.css");
+@import url("/css/conversation.css");
+@import url("/css/composer.css");
+@import url("/css/modals.css");
+@import url("/css/workspace.css");
+@import url("/css/artifacts.css");
+@import url("/css/execution.css");

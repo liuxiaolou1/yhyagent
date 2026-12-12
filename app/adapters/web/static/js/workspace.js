@@ -12,6 +12,7 @@ import {
   fileKindIcon,
   formatFileSize,
   generateClientId,
+  icon as uiIcon,
   node,
   sessionPath,
 } from "./utils.js";
@@ -223,7 +224,7 @@ function makeRightPill({ tabId, icon, label, count = 0, closeable = false, onClo
   pill.setAttribute("aria-selected", String(rightTabsState.activeTabId === tabId));
   pill.title = label;
   pill.tabIndex = 0;
-  pill.append(node("span", "", icon), node("span", "right-tab-label", label));
+  pill.append(uiIcon(icon), node("span", "right-tab-label", label));
   if (count > 0) {
     pill.append(node("span", "right-tab-count", String(count)));
   }
@@ -267,18 +268,18 @@ export function renderRightTabs() {
     ? Number(artifactsData?.change_count ?? state.active?.change_count ?? 0)
     : 0;
 
-  pills.push(makeRightPill({ tabId: "view:overview", icon: "📦", label: "概览", count: artifactCount }));
-  pills.push(makeRightPill({ tabId: "view:changes", icon: "±", label: "变更", count: changeCount }));
+  pills.push(makeRightPill({ tabId: "view:overview", icon: "Folder", label: "文件", count: artifactCount }));
+  pills.push(makeRightPill({ tabId: "view:changes", icon: "FileDiff", label: "变更", count: changeCount }));
 
   const activeBranch = sideState.branches.find((b) => b.id === sideState.sideId);
-  const sideLabel = activeBranch?.title || (sideState.sideId ? "侧边分支" : "Side Question");
-  pills.push(makeRightPill({ tabId: "side:active", icon: "💬", label: sideLabel }));
+  const sideLabel = activeBranch?.title || (sideState.sideId ? "侧边分支" : "追问");
+  pills.push(makeRightPill({ tabId: "side:active", icon: "MessagesSquare", label: sideLabel }));
 
   for (const fileTab of rightTabsState.fileTabs) {
     pills.push(
       makeRightPill({
         tabId: `file:${fileTab.id}`,
-        icon: fileKindIcon(fileTab.kind, fileTab.filename),
+        icon: "File",
         label: fileTab.filename,
         closeable: true,
         onClose: () => closeFilePreviewTab(fileTab.id),
@@ -289,6 +290,19 @@ export function renderRightTabs() {
   strip.replaceChildren(...pills);
 
   const tabId = rightTabsState.activeTabId;
+  for (const [id, tab] of [["show-files", "view:overview"], ["show-changes", "view:changes"], ["toggle-side", "side:active"]]) {
+    elements[id].setAttribute("aria-expanded", String(sideState.open && tabId === tab));
+  }
+  if (sideState.open) {
+    const active = strip.querySelector('[aria-selected="true"]');
+    if (active) {
+      const left = active.offsetLeft - strip.offsetLeft;
+      if (left < strip.scrollLeft) strip.scrollLeft = left;
+      else if (left + active.offsetWidth > strip.scrollLeft + strip.clientWidth) {
+        strip.scrollLeft = left + active.offsetWidth - strip.clientWidth;
+      }
+    }
+  }
   elements["artifacts-overview-view"].hidden = tabId !== "view:overview";
   elements["changes-view"].hidden = tabId !== "view:changes";
   elements["side-chat-view"].hidden = tabId !== "side:active";
@@ -300,7 +314,7 @@ export function setRightPanelFullscreen(enabled) {
   elements["side-panel"]?.classList.toggle("fullscreen", rightTabsState.fullscreen);
   if (elements["toggle-side-fullscreen"]) {
     elements["toggle-side-fullscreen"].setAttribute("aria-pressed", String(rightTabsState.fullscreen));
-    elements["toggle-side-fullscreen"].textContent = rightTabsState.fullscreen ? "🗗" : "⛶";
+    elements["toggle-side-fullscreen"].replaceChildren(uiIcon(rightTabsState.fullscreen ? "Minimize2" : "Maximize2"));
   }
 }
 
@@ -625,8 +639,8 @@ async function renderActiveFilePreview(fileTab) {
       "p",
       "preview-note",
       preview.truncated
-        ? `仅预览前 ${(preview.rows || []).length} / ${preview.total_rows} 行。点击左侧行号可多选行，或划选单元格触发 Quote / Side Question。`
-        : "点击左侧行号可多选整行，或直接划选单元格文字触发 Quote (Ctrl+L) / Side Question (Ctrl+E)。",
+        ? `仅预览前 ${(preview.rows || []).length} / ${preview.total_rows} 行。点击左侧行号可多选行，或划选单元格触发 引用或侧边追问。`
+        : "点击左侧行号可多选整行，或直接划选单元格文字触发 引用 (Ctrl+L) 或侧边追问 (Ctrl+E)。",
     );
     frag.append(note);
 
@@ -786,6 +800,12 @@ export function clearUserFileUiState() {
 }
 
 export function bindWorkspaceEvents() {
+  for (const [id, tab] of [["show-files", "view:overview"], ["show-changes", "view:changes"]]) {
+    elements[id].addEventListener("click", () => {
+      if (sideState.open && rightTabsState.activeTabId === tab) actions.setSidePanel(false);
+      else openRightWorkspaceView(tab);
+    });
+  }
   elements["attach-file"]?.addEventListener("click", () => elements["file-input"]?.click());
   elements["file-input"]?.addEventListener("change", (event) => {
     const files = event.target.files;

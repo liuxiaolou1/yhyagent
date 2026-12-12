@@ -5,23 +5,26 @@
 
 import { request } from "./auth.js";
 import { actions, activeStreams, elements, executionState, showError, state } from "./state.js";
-import { copyTextWithFallback, formatThinkingDuration, node, sessionPath } from "./utils.js";
+import { copyTextWithFallback, formatThinkingDuration, icon, node, sessionPath } from "./utils.js";
 
 export const EXECUTION_MODE_META = {
   request_review: {
-    icon: "👁",
+    icon: "ShieldCheck",
+    shortName: "逐次确认",
     title: "Request Review",
-    badge: "Default",
+    badge: "默认",
     desc: "每条命令执行前都需要人工审批。",
   },
   auto: {
-    icon: "⚡",
+    icon: "Zap",
+    shortName: "自动",
     title: "Auto",
     badge: "",
     desc: "云端 Docker 沙箱自动执行；本地仅放行安全只读命令。",
   },
   turbo: {
-    icon: "🛡️",
+    icon: "ShieldAlert",
+    shortName: "免审批",
     title: "Turbo",
     badge: "",
     desc: "本会话免审批直接执行命令（保留灾难拦截与密钥脱敏）。",
@@ -46,8 +49,8 @@ export function renderExecutionTrigger() {
   if (!trigger || !iconEl || !labelEl) return;
   const meta = EXECUTION_MODE_META[executionState.mode] || EXECUTION_MODE_META.request_review;
   const isLocal = executionState.target === "local";
-  iconEl.textContent = isLocal ? "💻" : "☁️";
-  labelEl.textContent = meta.title;
+  iconEl.querySelector("use").setAttribute("href", isLocal ? "#icon-Monitor" : "#icon-Cloud");
+  labelEl.textContent = meta.shortName;
   trigger.dataset.mode = executionState.mode;
   trigger.dataset.target = executionState.target;
   const targetLabel = isLocal ? "本地环境" : "云端沙箱";
@@ -118,7 +121,7 @@ export function renderExecutionPanel() {
   const targetChoices = [
     {
       id: "cloud",
-      icon: "☁️",
+      icon: "Cloud",
       title: cloudInfo.label || "云环境 (Docker 沙箱)",
       subtitle: cloudInfo.sandbox_available
         ? "服务器隔离容器执行，默认断网，不触碰宿主机"
@@ -128,7 +131,7 @@ export function renderExecutionPanel() {
     },
     {
       id: "local",
-      icon: "💻",
+      icon: "Monitor",
       title: "本地环境",
       subtitle: localInfo.connected
         ? `已连接 · ${localInfo.hostname || "本机"}${localInfo.default_shell ? ` · ${localInfo.default_shell}` : ""} · ${localInfo.allowed_root || ""}`
@@ -144,7 +147,7 @@ export function renderExecutionPanel() {
       btn.type = "button";
       btn.disabled = Boolean(choice.disabled);
       btn.setAttribute("aria-pressed", String(choice.active));
-      btn.append(node("span", "exec-option-icon", choice.icon));
+      btn.append(icon(choice.icon));
       const body = node("span", "exec-option-body");
       body.append(
         node("span", "exec-option-title", choice.title),
@@ -190,10 +193,10 @@ export function renderExecutionPanel() {
       btn.type = "button";
       btn.disabled = disabled;
       btn.setAttribute("aria-pressed", String(active));
-      btn.append(node("span", "exec-option-icon", meta.icon));
+      btn.append(icon(meta.icon));
       const body = node("span", "exec-option-body");
       const titleRow = node("span", "exec-option-title-row");
-      titleRow.append(node("span", "exec-option-title", meta.title));
+      titleRow.append(node("span", "exec-option-title", meta.shortName + " · " + meta.title));
       if (meta.badge) titleRow.append(node("span", "exec-default-badge", meta.badge));
       body.append(titleRow, node("span", "exec-option-desc", info.reason && !disabled ? info.reason : meta.desc));
       btn.append(body);

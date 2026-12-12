@@ -5,7 +5,7 @@
 
 import { authHeaders, handleUnauthorized, request } from "./auth.js";
 import { selectedModel } from "./models.js";
-import { elements, rightTabsState, sideState, state } from "./state.js";
+import { actions, elements, mobile, rightTabsState, sideState, state } from "./state.js";
 import {
   buildReasoningBox,
   consumeSSE,
@@ -82,7 +82,7 @@ export function renderSideBranches() {
   blank.value = "";
   blank.textContent = sideState.branches.length
     ? `新分支（已有 ${sideState.branches.length} 个独立分支）`
-    : "新分支（自动独立落盘）";
+    : "新分支";
   options.push(blank);
   for (const b of sideState.branches) {
     const opt = document.createElement("option");
@@ -263,8 +263,9 @@ export function setSidePanel(open, options = {}) {
   sideState.open = Boolean(open);
   elements["side-panel"].hidden = !sideState.open;
   elements.workspace.dataset.sideOpen = String(sideState.open);
-  elements["toggle-side"].setAttribute("aria-expanded", String(sideState.open));
   if (sideState.open) {
+    actions.setPickerPanel();
+    actions.setContextPopover(false);
     if (!options.keepActiveTab) {
       rightTabsState.activeTabId = "side:active";
     }
@@ -272,14 +273,26 @@ export function setSidePanel(open, options = {}) {
     const activeParent = currentParentSessionId();
     const keepSideId = sideState.parentId === activeParent ? (sideState.sideId || "") : "";
     void loadSideBranches(activeParent, keepSideId);
-    if (!rightTabsState.activeTabId.startsWith("file:")) {
+    if (rightTabsState.activeTabId === "side:active") {
       renderSideConversation();
       updateSideComposer();
       elements["side-prompt"].focus();
     }
+    if (mobile.matches && rightTabsState.activeTabId !== "side:active") elements["close-side"].focus();
   } else {
+    setRightPanelFullscreen(false);
     hideSelectionToolbar();
+    for (const id of ["toggle-side", "show-files", "show-changes"]) {
+      elements[id].setAttribute("aria-expanded", "false");
+    }
   }
+  syncMobilePanel();
+}
+
+function syncMobilePanel() {
+  const covered = sideState.open && mobile.matches;
+  elements.main.inert = covered || elements.sidebar.dataset.open === "true";
+  elements.sidebar.inert = covered;
 }
 
 export function updateSideComposer() {
@@ -651,7 +664,7 @@ export function triggerSideFromSelection(explicitText = "") {
 
 function maxSideWidth() {
   if (window.innerWidth <= 1080) return Math.max(MIN_SIDE_WIDTH, Math.floor(window.innerWidth * 0.92));
-  return Math.max(MIN_SIDE_WIDTH, Math.min(Math.floor(window.innerWidth * 0.72), window.innerWidth - 248 - 320));
+  return Math.max(MIN_SIDE_WIDTH, Math.min(Math.floor(window.innerWidth * 0.72), window.innerWidth - elements.sidebar.getBoundingClientRect().width - 340));
 }
 
 function clampSideWidth(px) {
@@ -752,10 +765,18 @@ export function bindSideChatEvents() {
     setMainQuote("");
     elements.prompt.focus();
   });
-  elements["toggle-side"]?.addEventListener("click", () => setSidePanel(!sideState.open));
+  mobile.addEventListener("change", syncMobilePanel);
+  elements["toggle-side"]?.addEventListener("click", () => {
+    setSidePanel(!sideState.open || rightTabsState.activeTabId !== "side:active");
+  });
+  elements["side-panel"].addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+    if (rightTabsState.fullscreen) setRightPanelFullscreen(false);
+    else elements["close-side"].click();
+  });
   elements["close-side"]?.addEventListener("click", () => {
-    setRightPanelFullscreen(false);
     setSidePanel(false);
+    elements["toggle-side"].focus();
   });
   elements["clear-side-quote"]?.addEventListener("click", () => setSideQuote(""));
   elements["clear-side"]?.addEventListener("click", () => {

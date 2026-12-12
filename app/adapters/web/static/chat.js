@@ -12,12 +12,12 @@ import {
   request,
   syncInviteCodeUi,
 } from "./js/auth.js";
+import { bindComposer, updateComposer } from "./js/composer.js";
+import { bindConversation, renderConversation } from "./js/conversation.js";
+import { bindNavigation, closeDrawer, renderHistory } from "./js/navigation.js";
 import { bindCustomizationsEvents } from "./js/customizations.js";
 import {
   bindExecutionEvents,
-  buildApprovalCard,
-  buildLiveStatusRow,
-  buildLiveTerminalCard,
   formatApprovalResolution,
   refreshExecutionCapabilities,
   renderExecutionPanel,
@@ -62,7 +62,6 @@ import {
   contextUsage,
   elements,
   executionState,
-  mobile,
   modelState,
   rememberSession,
   rightTabsState,
@@ -71,26 +70,20 @@ import {
   state,
 } from "./js/state.js";
 import {
-  buildReasoningBox,
   compactTokens,
   consumeSSE,
   formatStreamToolContent,
   generateClientId,
   node,
-  renderReply,
   resetStreamReasoning,
   sessionPath,
   startReasoningTimer,
   stopReasoningTimer,
-  toolDetails,
 } from "./js/utils.js";
 import {
   bindWorkspaceEvents,
   clearUserFileUiState,
-  countUniqueMessageAttachments,
   loadSessionArtifacts,
-  renderArtifactSummaryLinks,
-  renderAttachmentsList,
   renderChangesView,
   renderOverviewView,
   renderPendingFiles,
@@ -314,46 +307,8 @@ async function refreshContextUsage(force = false) {
 
 // ── 侧栏会话列表与状态加载 ─────────────────────────────────────────────────
 
-function setSidebar(open, restoreFocus = false) {
-  if (open) {
-    setPickerPanel();
-    setContextPopover(false);
-  }
-  elements.sidebar.dataset.open = String(open);
-  elements["open-sidebar"].setAttribute("aria-expanded", String(open));
-  elements.backdrop.hidden = !open;
-  elements.main.inert = open;
-  if (open) elements["close-sidebar"].focus();
-  if (restoreFocus) elements["open-sidebar"].focus();
-}
-
 function storeSummary({ id, title }) {
   state.sessions = [{ id, title }, ...state.sessions.filter((session) => session.id !== id)];
-}
-
-function renderHistory() {
-  const empty = elements["empty-history"];
-  empty.hidden = state.sessions.length > 0;
-  empty.textContent = state.historyError || "暂无会话";
-  const items = state.sessions.map(({ id, title }) => {
-    const item = node("li");
-    const button = node("button", "session-button");
-    const icon = node("span", "bubble-icon");
-    icon.setAttribute("aria-hidden", "true");
-    button.type = "button";
-    button.title = activeStreams.has(id) ? `${title}（正在回答…）` : title;
-    if (id === state.active?.id) button.setAttribute("aria-current", "true");
-    button.append(icon, node("span", "session-title", title));
-    if (activeStreams.has(id)) {
-      const dot = node("span", "session-streaming-dot");
-      dot.setAttribute("aria-label", "正在生成回复");
-      button.append(dot);
-    }
-    button.addEventListener("click", () => selectSession(id));
-    item.append(button);
-    return item;
-  });
-  elements.sessions.replaceChildren(...items);
 }
 
 async function loadHistory() {
@@ -363,7 +318,9 @@ async function loadHistory() {
     return;
   }
   try {
+    const token = authState.token;
     const sessions = await request("/api/sessions");
+    if (token !== authState.token) return;
     const known = new Set(state.sessions.map(({ id }) => id));
     state.sessions.push(...sessions.filter(({ id }) => !known.has(id)));
     state.historyError = "";
@@ -402,206 +359,20 @@ async function loadStatus() {
   }
 }
 
-// ── 主对话消息渲染与输入控制 ───────────────────────────────────────────────
-
-function assistantMessage(
-  content,
-  pending = false,
-  modelName = "",
-  attachments = [],
-  reasoning = "",
-  reasoningOptions = null,
-) {
-  const message = node("article", "message assistant");
-  const mark = node("span", "agent-mark");
-  mark.setAttribute("aria-hidden", "true");
-  message.setAttribute("aria-label", "MyAgent");
-  const hasReasoning = Boolean(String(reasoning || "").trim());
-  const reply = pending && !hasReasoning ? node("div", "pending", content) : renderReply(content || "");
-  if (pending && !hasReasoning) reply.setAttribute("role", "status");
-  if (hasReasoning) {
-    reply.prepend(buildReasoningBox(reasoning, reasoningOptions || { streaming: false, open: false }));
-  }
-  if (!pending && Array.isArray(attachments) && attachments.length) {
-    reply.append(renderAttachmentsList(attachments));
-  }
-  if (!pending && modelName) {
-    reply.append(node("div", "reply-model", `模型：${modelName}`));
-  }
-  message.append(mark, reply);
-  return message;
-}
-
-function renderConversation() {
-  const messages = state.active?.messages || [];
-  const conversation = elements.conversation;
-  elements.welcome.hidden = messages.length > 0;
-  conversation.hidden = messages.length === 0;
-  elements["chat-title"].textContent = state.active?.title || "新对话";
-
-  const rows = [];
-  let tools = [];
-  for (const message of messages) {
-    if (message.role === "tool") {
-      tools.push(message);
-      continue;
-    }
-    if (message.intermediate) continue;
-    if (tools.length) {
-      rows.push(toolDetails(tools));
-      tools = [];
-    }
-    if (message.role === "user") {
-      const row = node("article", "message user");
-      row.setAttribute("aria-label", "你");
-      const lines = String(message.content || "").split(/\r?\n/);
-      const quoteLines = [];
-      let idx = 0;
-      while (idx < lines.length && lines[idx].startsWith(">")) {
-        quoteLines.push(lines[idx].replace(/^>\s?/, ""));
-        idx += 1;
-      }
-      if (quoteLines.length && idx < lines.length && lines[idx].trim() === "") {
-        idx += 1;
-      }
-      if (quoteLines.length && idx < lines.length) {
-        row.append(node("blockquote", "user-quote", quoteLines.join("\n")));
-        row.append(document.createTextNode(lines.slice(idx).join("\n")));
-      } else {
-        row.append(document.createTextNode(message.content || ""));
-      }
-      if (Array.isArray(message.attachments) && message.attachments.length) {
-        row.append(renderAttachmentsList(message.attachments));
-      }
-      rows.push(row);
-    } else if (
-      message.role === "assistant" &&
-      (message.content || message.reasoning || (message.attachments && message.attachments.length))
-    ) {
-      rows.push(
-        assistantMessage(
-          message.content || "",
-          false,
-          message.model_name || "",
-          message.attachments || [],
-          message.reasoning || "",
-        ),
-      );
-    }
-  }
-  if (tools.length) rows.push(toolDetails(tools));
-
-  const currentStream = activeStreamForCurrent();
-  if (currentStream) {
-    if (currentStream.streamTools?.length) rows.push(toolDetails(currentStream.streamTools));
-    if (currentStream.pendingApprovals?.length) {
-      for (const appr of currentStream.pendingApprovals) {
-        rows.push(buildApprovalCard(appr));
-      }
-    }
-    if (currentStream.liveCommands?.length) {
-      for (const cmdItem of currentStream.liveCommands) {
-        rows.push(buildLiveTerminalCard(cmdItem));
-      }
-    }
-    if (currentStream.streamText || currentStream.streamReasoning) {
-      const stillThinking = Boolean(currentStream.streamReasoning && !currentStream.streamText);
-      const elapsedMs = stillThinking && currentStream.streamReasoningStartedAt
-        ? Date.now() - currentStream.streamReasoningStartedAt
-        : currentStream.streamReasoningElapsedMs || 0;
-      const live = assistantMessage(
-        currentStream.streamText || "",
-        false,
-        "",
-        [],
-        currentStream.streamReasoning || "",
-        {
-          streaming: stillThinking,
-          elapsedMs,
-          open: currentStream.streamReasoningOpen,
-          onUserToggle: (nextOpen) => {
-            currentStream.streamReasoningOpen = nextOpen;
-            currentStream.streamReasoningUserToggled = true;
-          },
-        },
-      );
-      live.dataset.streaming = "true";
-      rows.push(live);
-    } else {
-      rows.push(buildLiveStatusRow(currentStream));
-    }
-  } else if (state.active) {
-    const artifactCount = Number(state.active.artifact_count || 0) || countUniqueMessageAttachments(messages);
-    const changeCount = Number(state.active.change_count || 0);
-    if (artifactCount > 0 || changeCount > 0) {
-      rows.push(renderArtifactSummaryLinks(artifactCount, changeCount));
-    }
-  }
-  conversation.replaceChildren(...rows);
-  elements.viewport.scrollTop = elements.viewport.scrollHeight;
-}
-
-function updateComposer() {
-  const currentStream = activeStreamForCurrent();
-  const streaming = Boolean(currentStream);
-  const loading = state.loading;
-  const uploading = state.pendingFiles.some((item) => item.uploading);
-  const hasReadyFiles = state.pendingFiles.some((item) => !item.uploading && item.id);
-  const hasInput = Boolean(elements.prompt.value.trim() || hasReadyFiles);
-  const stopCompact = elements["stop-stream"];
-  const hint = elements["keyboard-hint"];
-
-  elements.prompt.readOnly = loading;
-  if (streaming) {
-    if (hasInput || uploading) {
-      if (stopCompact) {
-        stopCompact.hidden = false;
-        stopCompact.disabled = false;
-      }
-      elements.send.type = "submit";
-      elements.send.classList.remove("stop-btn");
-      elements.send.classList.add("steer-btn");
-      elements.send.disabled = loading || uploading || !hasInput || Boolean(currentStream.steeringSubmitting);
-      elements.send.textContent = uploading ? "上传中" : "引导发送";
-      elements.send.title = "排队发送引导消息，当前步骤完成后立即注入";
-      if (hint) hint.innerHTML = '<kbd>Enter</kbd> 引导发送 <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行';
-    } else {
-      if (stopCompact) stopCompact.hidden = true;
-      elements.send.type = "button";
-      elements.send.disabled = false;
-      elements.send.classList.remove("steer-btn");
-      elements.send.classList.add("stop-btn");
-      elements.send.textContent = "■ 停止";
-      elements.send.title = "停止当前回复生成";
-      if (hint) hint.textContent = "运行中输入内容可实时插话引导 · 点击停止可中断";
-    }
-  } else {
-    if (stopCompact) stopCompact.hidden = true;
-    elements.send.type = "submit";
-    elements.send.classList.remove("stop-btn", "steer-btn");
-    elements.send.disabled = loading || uploading || !selectedModel() || !hasInput;
-    elements.send.textContent = uploading ? "上传中" : "发送";
-    elements.send.title = "";
-    if (hint) hint.innerHTML = '<kbd>Enter</kbd> 发送 <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行';
-  }
-  elements["new-chat"].disabled = false;
-  if (elements["attach-file"]) elements["attach-file"].disabled = loading;
-  elements["open-add-model"].disabled = !modelState.ready;
-  for (const button of elements["model-options"].querySelectorAll(".delete-model")) {
-    button.disabled = activeStreams.size > 0;
-  }
-}
+// ── 会话切换 ────────────────────────────────────────────────────
 
 function newChat() {
   state.selectionSeq += 1;
   state.loading = false;
   state.active = null;
   setContextPopover(false);
+  setPickerPanel();
+  setMainQuote("");
   void refreshContextUsage();
   elements.prompt.value = "";
   rememberSession();
   switchRightWorkspaceSession(null);
-  setSidebar(false);
+  closeDrawer();
   showError();
   syncExecutionFromSession(null);
   renderHistory();
@@ -614,7 +385,8 @@ function newChat() {
 async function selectSession(id, focus = true) {
   const current = ++state.selectionSeq;
   setContextPopover(false);
-  setSidebar(false);
+  setPickerPanel();
+  closeDrawer();
   showError();
 
   const liveStream = activeStreamFor(id);
@@ -1209,7 +981,7 @@ async function startMainStream({
       renderConversation();
       renderSteerQueue();
       updateComposer();
-      if (elements.sidebar.dataset.open !== "true") elements.prompt.focus();
+      if (document.activeElement === document.body && !sideState.open) elements.prompt.focus();
     } else {
       renderSteerQueue();
       updateComposer();
@@ -1229,7 +1001,14 @@ Object.assign(actions, {
   loadStatus,
   loadHistory,
   abortAllMainStreams,
-  clearUserFileUiState,
+  clearUserFileUiState() {
+    clearUserFileUiState();
+    elements["session-search"].value = "";
+    state.sessions = [];
+    state.historyError = "";
+    if (sideState.open) setSidePanel(false);
+    newChat();
+  },
   renderModelPicker,
   setPickerPanel,
   renderExecutionPanel,
@@ -1246,31 +1025,6 @@ Object.assign(actions, {
 });
 
 function bindGlobalEvents() {
-  elements.composer.addEventListener("submit", sendMessage);
-  elements["stop-stream"]?.addEventListener("click", () => {
-    cancelSessionStream();
-  });
-  elements.send.addEventListener("click", (event) => {
-    if (isCurrentSessionStreaming() && elements.send.classList.contains("stop-btn")) {
-      event.preventDefault();
-      cancelSessionStream();
-    }
-  });
-  elements.prompt.addEventListener("input", updateComposer);
-  elements.prompt.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
-      if (isCurrentSessionStreaming()) {
-        const hasInput = Boolean(
-          elements.prompt.value.trim() || state.pendingFiles.some((item) => !item.uploading && item.id),
-        );
-        if (hasInput && !elements.send.disabled) elements.composer.requestSubmit();
-      } else if (!elements.send.disabled) {
-        elements.composer.requestSubmit();
-      }
-    }
-  });
-
   document.addEventListener("pointerdown", (event) => {
     const inModelPicker = elements["model-picker"]?.contains(event.target);
     const inExecControl = elements["execution-control"]?.contains(event.target);
@@ -1290,12 +1044,8 @@ function bindGlobalEvents() {
     if (open && contextUsage.failed) void refreshContextUsage(true);
   });
 
-  elements["new-chat"].addEventListener("click", newChat);
-  elements["open-sidebar"].addEventListener("click", () => setSidebar(true));
-  elements["close-sidebar"].addEventListener("click", () => setSidebar(false, true));
-  elements.backdrop.addEventListener("click", () => setSidebar(false, true));
-
   document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
     const mod = event.ctrlKey || event.metaKey;
     if (mod && !event.shiftKey && !event.altKey) {
       const key = event.key.toLowerCase();
@@ -1316,13 +1066,14 @@ function bindGlobalEvents() {
     if (event.key !== "Escape") return;
     if (!elements["selection-toolbar"].hidden) hideSelectionToolbar();
     if (!elements["context-popover"].hidden) setContextPopover(false, true);
-    if (elements.sidebar.dataset.open === "true") setSidebar(false, true);
   });
-  mobile.addEventListener("change", () => setSidebar(false));
 }
 
 // ── 启动入口 ───────────────────────────────────────────────────────────────
 
+bindNavigation({ newChat, selectSession });
+bindComposer({ sendMessage, cancelSessionStream });
+bindConversation();
 bindGlobalEvents();
 bindModelEvents();
 bindCustomizationsEvents();

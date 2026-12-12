@@ -64,7 +64,9 @@ export function renderAuthButton() {
   if (!btn) return;
   btn.hidden = !authState.enabled;
   if (!authState.enabled) return;
-  elements["auth-button-label"].textContent = authState.user ? `@${authState.user.username}` : "登录 / 注册";
+  const username = authState.user?.username;
+  elements["auth-button-label"].textContent = username || "登录 / 注册";
+  elements.avatar.textContent = username ? username[0].toUpperCase() : "M";
 }
 
 export function syncInviteCodeUi() {
@@ -74,11 +76,8 @@ export function syncInviteCodeUi() {
   if (field) field.hidden = !required;
   if (input) input.required = required;
   const subtitle = elements["auth-subtitle"];
-  if (subtitle) {
-    subtitle.textContent = required
-      ? "使用用户名密码登录；新用户需凭管理员邀请码与邮箱验证码注册（暂不支持手机号注册）。"
-      : "使用用户名密码登录，或通过邮箱验证码注册与找回密码（暂不支持手机号注册）。";
-  }
+  subtitle.hidden = authState.activeTab !== "register" || Boolean(authState.user);
+  subtitle.textContent = required ? "注册需要管理员提供的邀请码和邮箱验证码。" : "使用邮箱验证码创建新账号。";
 }
 
 const INVITE_STATUS_LABELS = {
@@ -211,6 +210,9 @@ export async function loadInviteCodes() {
 
 export function setAuthTab(tab) {
   authState.activeTab = tab;
+  syncInviteCodeUi();
+  elements["auth-tab-reset"].hidden = tab !== "reset";
+  elements["auth-tab-register"].hidden = tab === "reset";
   setNotice("auth-error");
   setNotice("auth-success");
   const tabs = ["login", "register", "reset"];
@@ -227,6 +229,11 @@ export function openAuthDialog(tab = "login", notice = "") {
   if (!dialog) return;
   syncInviteCodeUi();
   const loggedIn = Boolean(authState.user);
+  const required = authState.required && !loggedIn;
+  dialog.dataset.guest = String(!loggedIn);
+  dialog.dataset.required = String(required);
+  elements["auth-dialog-title"].textContent = loggedIn ? "账号与安全" : "MyAgent";
+  elements["close-auth"].hidden = required;
   elements["auth-guest-view"].hidden = loggedIn;
   elements["auth-user-view"].hidden = !loggedIn;
   const showAdminInvites = loggedIn && Boolean(authState.isAdmin);
@@ -249,6 +256,9 @@ export function openAuthDialog(tab = "login", notice = "") {
     if (notice) setNotice("auth-error", notice);
   }
   if (!dialog.open) dialog.showModal();
+  if (!loggedIn && !matchMedia("(pointer: coarse)").matches) {
+    dialog.querySelector("form:not([hidden]) input:not([type=hidden]):not([hidden] *)")?.focus();
+  }
 }
 
 export function handleUnauthorized(message) {

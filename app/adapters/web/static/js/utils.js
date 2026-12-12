@@ -85,6 +85,17 @@ export function node(tag, className, text) {
   return element;
 }
 
+export function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ui-icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#icon-" + name);
+  svg.append(use);
+  return svg;
+}
+
 export function sessionPath(id) {
   return `/api/sessions/${encodeURIComponent(id)}`;
 }
@@ -187,18 +198,50 @@ export function appendInline(target, text) {
   target.append(text.slice(offset));
 }
 
+function appendText(reply, text) {
+  // 仅生成受支持的节点，模型返回的 HTML 始终作为纯文本处理。
+  const heading = /^#{1,6} +(.+?)\r?$/gm;
+  let offset = 0;
+  for (const match of text.matchAll(heading)) {
+    appendInline(reply, text.slice(offset, match.index).replace(/\r?\n$/, ""));
+    const level = Math.min(4, match[0].indexOf(" ") + 1);
+    const title = node("h" + level);
+    appendInline(title, match[1]);
+    reply.append(title);
+    offset = match.index + match[0].length;
+    if (text[offset] === "\n") offset++;
+  }
+  appendInline(reply, text.slice(offset));
+}
+
+function codeBlock(language, text) {
+  const block = node("div", "code-block");
+  const toolbar = node("div", "code-toolbar");
+  const copy = node("button", "", "复制代码");
+  copy.type = "button";
+  const pre = node("pre");
+  const code = node("code", "", text);
+  pre.append(code);
+  copy.addEventListener("click", async () => {
+    const copied = await copyTextWithFallback(text, code);
+    copy.textContent = copied ? "已复制" : "请手动复制";
+    setTimeout(() => { copy.textContent = "复制代码"; }, 1800);
+  });
+  toolbar.append(node("span", "", language || "代码"), copy);
+  block.append(toolbar, pre);
+  return block;
+}
+
 export function renderReply(content) {
   const reply = node("div", "reply");
-  const parts = content.split(/(?:^|\r?\n)```[^\r\n]*\r?\n([\s\S]*?)\r?\n```(?=\r?\n|$)/g);
-  parts.forEach((part, index) => {
-    if (index % 2) {
-      const code = node("pre");
-      code.append(node("code", "", part));
-      reply.append(code);
-    } else {
-      appendInline(reply, part);
-    }
-  });
+  const fences = /(?:^|\r?\n)```([^\r\n]*)\r?\n([\s\S]*?)\r?\n```(?=\r?\n|$)/g;
+  let offset = 0;
+  for (const match of content.matchAll(fences)) {
+    appendText(reply, content.slice(offset, match.index));
+    reply.append(codeBlock(match[1].trim(), match[2]));
+    offset = match.index + match[0].length;
+  }
+  appendText(reply, content.slice(offset));
   return reply;
 }
 
